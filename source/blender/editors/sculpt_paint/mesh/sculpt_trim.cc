@@ -841,14 +841,17 @@ static bool can_invoke(const bContext &C)
 
 static void report_invalid_mode(const bke::pbvh::Type pbvh_type, ReportList &reports)
 {
-  if (pbvh_type == bke::pbvh::Type::BMesh) {
-    BKE_report(&reports, RPT_ERROR, "Not supported in dynamic topology mode");
-  }
-  else if (pbvh_type == bke::pbvh::Type::Grids) {
-    BKE_report(&reports, RPT_ERROR, "Not supported in multi-resolution mode");
-  }
-  else {
-    BLI_assert_unreachable();
+  switch (pbvh_type) {
+    case bke::pbvh::Type::BMesh:
+      BKE_report(&reports, RPT_ERROR, "Not supported in dynamic topology mode");
+      break;
+    case bke::pbvh::Type::Grids:
+    case bke::pbvh::Type::Multires:
+      BKE_report(&reports, RPT_ERROR, "Not supported in multi-resolution mode");
+      break;
+    case bke::pbvh::Type::Mesh:
+      BLI_assert_unreachable();
+      break;
   }
 }
 
