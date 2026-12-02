@@ -15,12 +15,14 @@
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
 #include "DNA_view3d_types.h"
+#include "DNA_workspace_types.h"
 
 #include "BLI_listbase.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_sys_types.hh"
 
 #include "BKE_brush.hh"
+#include "BKE_idtype.hh"
 #include "BKE_main.hh"
 #include "BKE_node.hh"
 #include "BKE_node_runtime.hh"
@@ -78,8 +80,7 @@ static void version_float_socket_precision(Main &bmain)
         if (bNodeTreeInterfaceSocket *socket =
                 bke::node_interface::get_item_as<bNodeTreeInterfaceSocket>(&item))
         {
-          const bke::bNodeSocketType *typeinfo = socket->socket_typeinfo();
-          if (typeinfo && typeinfo->type == SOCK_FLOAT && socket->socket_data) {
+          if (socket->socket_typeinfo().type == SOCK_FLOAT && socket->socket_data) {
             version_float_socket_value_precision(
                 *static_cast<bNodeSocketValueFloat *>(socket->socket_data));
           }
@@ -199,7 +200,7 @@ void blo_do_versions_504(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
 
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 9)) {
     for (Brush &brush : bmain->brushes) {
-      if ((brush.ob_mode & OB_MODE_TEXTURE_PAINT) != 0) {
+      if (brush.ob_mode & OB_MODE_TEXTURE_PAINT) {
         BKE_brush_init_mesh_automasking_settings(&brush);
       }
     }
@@ -225,6 +226,19 @@ void blo_do_versions_504(FileData * /*fd*/, Library * /*lib*/, Main *bmain)
           }
         }
       }
+    }
+  }
+
+  /* Enable scene strip range for playback by default. */
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 11)) {
+    for (WorkSpace &workspace : bmain->workspaces) {
+      workspace.flags |= WORKSPACE_USE_STRIP_SCENE_RANGE_FOR_PLAYBACK;
+    }
+  }
+
+  if (!MAIN_VERSION_FILE_ATLEAST(bmain, 504, 12)) {
+    for (Brush &brush : bmain->brushes) {
+      bke::brush::curves_ensure(brush);
     }
   }
 

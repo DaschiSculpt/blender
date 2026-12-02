@@ -1125,9 +1125,12 @@ PropertyRNA *RNA_struct_type_find_property_no_base(StructRNA *srna, const UStrin
 
 PropertyRNA *RNA_struct_type_find_property(StructRNA *srna, const char *identifier)
 {
-  const UString identifier_ustr(identifier);
+  const std::optional<UString> identifier_ustr = UString::find(identifier);
+  if (!identifier_ustr) {
+    return nullptr;
+  }
   for (; srna; srna = srna->base) {
-    PropertyRNA *prop = RNA_struct_type_find_property_no_base(srna, identifier_ustr);
+    PropertyRNA *prop = RNA_struct_type_find_property_no_base(srna, *identifier_ustr);
     if (prop != nullptr) {
       return prop;
     }
@@ -6564,6 +6567,7 @@ static void update_idprop_float(PointerRNA &rna_ptr, PropertyRNA &rna_prop, IDPr
 static void update_idprop_id(Main &bmain,
                              PointerRNA &rna_ptr,
                              PropertyRNA &rna_prop,
+                             const StructRNA *prop_srna,
                              IDProperty &idprop)
 {
   const auto fill_new = [&]() {
@@ -6573,7 +6577,10 @@ static void update_idprop_id(Main &bmain,
     IDP_AssignID(&idprop, default_ptr.data_as<ID>(), 0);
   };
   if (idprop.type == IDP_ID) {
-    return;
+    ID *id = IDP_ID_get(&idprop);
+    if (!id || RNA_struct_is_a(RNA_id_pointer_create(id).type, prop_srna)) {
+      return;
+    }
   }
   fill_new();
 }
@@ -6647,7 +6654,7 @@ static void sync_system_properties(
       case PROP_POINTER: {
         StructRNA *prop_srna = RNA_property_pointer_type(&ptr, &rna_prop);
         if (RNA_struct_is_ID(prop_srna)) {
-          update_idprop_id(bmain, ptr, rna_prop, *idprop);
+          update_idprop_id(bmain, ptr, rna_prop, prop_srna, *idprop);
         }
         else if (const IDPropertyStructTypeInfo *info = rna_struct_idprop_struct_type(prop_srna)) {
           if (idprop->type != info->idp_type || idprop->data.pointer == nullptr) {

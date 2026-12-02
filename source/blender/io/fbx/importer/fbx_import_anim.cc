@@ -155,11 +155,8 @@ static Vector<ElementAnimations> gather_animated_properties(const FbxElementMapp
       if (obj == nullptr) {
         continue;
       }
-      /* Ignore animation of rigged meshes (very hard to handle; matches behavior of python fbx
-       * importer). */
-      if (obj->type == OB_MESH && obj->parent && obj->parent->type == OB_ARMATURE &&
-          (obj->partype & PARTYPE) != PARBONE)
-      {
+      /* The original animation is in the wrong space for a reparented mesh. */
+      if (mapping.meshes_reparented_to_armature.contains(obj)) {
         continue;
       }
       target_id = &obj->id;
@@ -301,6 +298,20 @@ static void create_transform_curve_data(const FbxElementMapping &mapping,
     bone_xform = ufbx_matrix_invert(&bone_xform);
   }
 
+  /* Objects parented to a bone have their transform relative to the bone tail, apply the same
+   * offset to the animated transform. */
+  bool has_bone_parent_offset = false;
+  ufbx_matrix bone_parent_offset = ufbx_identity_matrix;
+  if (!is_bone && anim.target_id->id_type() == ID_OB) {
+    const Object *obj = reinterpret_cast<const Object *>(anim.target_id);
+    if (obj->parent != nullptr && obj->partype == PARBONE && fnode->parent != nullptr &&
+        mapping.node_is_blender_bone.contains(fnode->parent))
+    {
+      has_bone_parent_offset = true;
+      bone_parent_offset = mapping.calc_bone_child_offset_matrix(fnode->parent);
+    }
+  }
+
   int rot_channels = 3;
   /* Bones are created with quaternion rotation. */
   eRotationModes rot_mode = is_bone ? ROT_MODE_QUAT : anim.object_rotmode;
@@ -387,7 +398,13 @@ static void create_transform_curve_data(const FbxElementMapping &mapping,
     }
 
     if (is_bone) {
-      ufbx_matrix matrix = calc_bone_pose_matrix(xform, *fnode, bone_xform);
+      ufbx_matrix matrix = calc_bone_pose_matrix(
+          xform, *fnode, bone_xform, mapping.find_bone_correction(fnode));
+      xform = ufbx_matrix_to_transform(&matrix);
+    }
+    else if (has_bone_parent_offset) {
+      ufbx_matrix matrix = ufbx_transform_to_matrix(&xform);
+      matrix = ufbx_matrix_mul(&bone_parent_offset, &matrix);
       xform = ufbx_matrix_to_transform(&matrix);
     }
     else {
@@ -439,7 +456,7 @@ static void create_camera_curves(const ufbx_metadata &metadata,
                                  const double fps,
                                  const float anim_offset)
 {
-  if (anim.target_id == nullptr || GS(anim.target_id->name) != ID_CA) {
+  if (anim.target_id == nullptr || anim.target_id->id_type() != ID_CA) {
     return;
   }
 
@@ -476,7 +493,7 @@ static void create_material_curves(const ElementAnimations &anim,
                                    const double fps,
                                    const float anim_offset)
 {
-  if (anim.target_id == nullptr || GS(anim.target_id->name) != ID_MA) {
+  if (anim.target_id == nullptr || anim.target_id->id_type() != ID_MA) {
     return;
   }
 
@@ -577,7 +594,7 @@ void import_animations(Main &bmain,
         /* Create a slot for this ID. */
         BLI_assert(id != nullptr);
         const std::string slot_name = id->name;
-        animrig::Slot &slot = action.slot_add_for_id_type(GS(id->name));
+        animrig::Slot &slot = action.slot_add_for_id_type(id->id_type());
         action.slot_identifier_define(slot, slot_name);
 
         /* Assign this action & slot to ID. */

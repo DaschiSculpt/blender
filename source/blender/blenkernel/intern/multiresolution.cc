@@ -1120,8 +1120,12 @@ void Multiresolution::bvh_partition_ensure(const int top_level,
   }
 
   const int new_len = top_level;
-  this->bvh_partitions = static_cast<BVHPartition *>(
-      MEM_realloc_zeroed(this->bvh_partitions, sizeof(BVHPartition) * new_len));
+  BVHPartition *new_partitions = MEM_new_array_zeroed<BVHPartition>(new_len, __func__);
+  if (this->bvh_partitions != nullptr) {
+    std::copy_n(this->bvh_partitions, this->bvh_partitions_len, new_partitions);
+    MEM_delete(this->bvh_partitions);
+  }
+  this->bvh_partitions = new_partitions;
   this->bvh_partitions_len = new_len;
   this->runtime->bvh_partition_sharing.resize(new_len);
 

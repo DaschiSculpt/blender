@@ -6,6 +6,7 @@
  * \ingroup edsculpt
  */
 
+#include <atomic>
 #include <limits>
 
 #include "BLI_array.hh"
@@ -50,8 +51,6 @@
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
-
-#include "atomic_ops.h"
 
 #include "sculpt_multires.hh"
 
@@ -327,13 +326,9 @@ static int3 low_tri_corners(const OffsetIndices<int> faces, const int tri)
 
 static void claim_slot(int32_t &slot, const int32_t tri)
 {
-  int32_t old = atomic_load_int32(&slot);
-  while (tri < old) {
-    const int32_t prev = atomic_cas_int32(&slot, old, tri);
-    if (prev == old) {
-      break;
-    }
-    old = prev;
+  std::atomic_ref<int32_t> slot_atomic(slot);
+  int32_t old = slot_atomic.load(std::memory_order_relaxed);
+  while (tri < old && !slot_atomic.compare_exchange_weak(old, tri, std::memory_order_relaxed)) {
   }
 }
 

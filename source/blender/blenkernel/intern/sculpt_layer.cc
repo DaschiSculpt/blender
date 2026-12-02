@@ -6,6 +6,10 @@
  * \ingroup bke
  */
 
+#include <algorithm>
+
+#include "MEM_guardedalloc.h"
+
 #include "DNA_attribute_types.h"
 #include "DNA_object_types.h"
 
@@ -320,6 +324,17 @@ static void copy_layer_attributes(Mesh &mesh, const StringRef src_name, const St
   }
 }
 
+static void resize_sculpt_layers(Mesh &mesh, const int new_len)
+{
+  SculptLayer *new_layers = MEM_new_array_uninitialized<SculptLayer>(new_len, __func__);
+  const int copy_count = std::min(mesh.sculpt_layers_len, new_len);
+  if (copy_count > 0 && mesh.sculpt_layers != nullptr) {
+    std::copy_n(mesh.sculpt_layers, copy_count, new_layers);
+  }
+  MEM_SAFE_DELETE(mesh.sculpt_layers);
+  mesh.sculpt_layers = new_layers;
+}
+
 void duplicate_active_layer(Mesh &mesh)
 {
   const int src_index = mesh.active_layer_index;
@@ -329,8 +344,7 @@ void duplicate_active_layer(Mesh &mesh)
       mesh, std::string(mesh.sculpt_layers[src_index].name));
 
   const int new_len = mesh.sculpt_layers_len + 1;
-  mesh.sculpt_layers = static_cast<SculptLayer *>(
-      MEM_realloc_uninitialized(mesh.sculpt_layers, sizeof(SculptLayer) * new_len));
+  resize_sculpt_layers(mesh, new_len);
 
   for (int i = mesh.sculpt_layers_len - 1; i > src_index; --i) {
     mesh.sculpt_layers[i + 1] = mesh.sculpt_layers[i];
@@ -433,8 +447,7 @@ void merge_active_layer_down(Mesh &mesh)
 void add_layer(Mesh &mesh, const StringRef layer_name)
 {
   const int new_len = mesh.sculpt_layers_len + 1;
-  mesh.sculpt_layers = static_cast<SculptLayer *>(
-      MEM_realloc_uninitialized(mesh.sculpt_layers, sizeof(SculptLayer) * new_len));
+  resize_sculpt_layers(mesh, new_len);
 
   std::string unique_name = get_unique_layer_name(mesh, layer_name);
 
@@ -475,8 +488,7 @@ void remove_active_layer(Mesh &mesh)
     mesh.active_layer_index = -1;
   }
   else {
-    mesh.sculpt_layers = static_cast<SculptLayer *>(
-        MEM_realloc_uninitialized(mesh.sculpt_layers, sizeof(SculptLayer) * new_len));
+    resize_sculpt_layers(mesh, new_len);
     mesh.active_layer_index = std::min(index, new_len - 1);
   }
 }

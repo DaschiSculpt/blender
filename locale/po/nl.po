@@ -1,9 +1,9 @@
 
 msgid ""
 msgstr ""
-"Project-Id-Version: Blender 5.4.0 Alpha (b'023dcaed86e9')\n"
+"Project-Id-Version: Blender 5.4.0 Alpha (b'62e45a516c66')\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-16 11:03+0000\n"
+"POT-Creation-Date: 2026-11-30 08:37+0000\n"
 "PO-Revision-Date: 2026-07-08 11:12+0000\n"
 "Last-Translator: Timo Hoetmer <timo@timohoetmer.nl>\n"
 "Language-Team: Dutch <https://translate.blender.org/projects/blender-ui/ui/nl/>\n"
@@ -5760,12 +5760,20 @@ msgid "Dots"
 msgstr "Stippen"
 
 
-msgid "Navigation"
-msgstr "Navigatie"
-
-
 msgid "Import"
 msgstr "Importeren"
+
+
+msgid "Mirror"
+msgstr "Spiegel"
+
+
+msgid "Local View"
+msgstr "Lokale Scherm"
+
+
+msgid "Navigation"
+msgstr "Navigatie"
 
 
 msgid "Select Similar"
@@ -5774,6 +5782,14 @@ msgstr "Selecteer Vergelijkbaar"
 
 msgid "Select Linked"
 msgstr "Selecteer Aaneengesloten"
+
+
+msgid "Linked"
+msgstr "Gekoppeld"
+
+
+msgid "Layout"
+msgstr "Indeling"
 
 
 msgid "Light"
@@ -5804,14 +5820,6 @@ msgid "Convert"
 msgstr "Converteer"
 
 
-msgid "Linked"
-msgstr "Gekoppeld"
-
-
-msgid "Layout"
-msgstr "Indeling"
-
-
 msgid "Hooks"
 msgstr "Haken"
 
@@ -5822,14 +5830,6 @@ msgstr "Maak Transformatie Leeg"
 
 msgid "Names"
 msgstr "Namen"
-
-
-msgid "Mirror"
-msgstr "Spiegel"
-
-
-msgid "Local View"
-msgstr "Lokale Scherm"
 
 
 msgctxt "MovieClip"
@@ -8312,6 +8312,10 @@ msgid "Delete Hierarchy"
 msgstr "Verwijder Hiërarchie"
 
 
+msgid "Rename"
+msgstr "Hernoemen"
+
+
 msgid "Delete selected objects and collections"
 msgstr "Verwijder geselecteerde objecten en collecties"
 
@@ -8331,10 +8335,6 @@ msgstr "Maak Lokaal"
 
 msgid "Paste"
 msgstr "Plakken"
-
-
-msgid "Rename"
-msgstr "Hernoemen"
 
 
 msgid "Reload"
@@ -10932,11 +10932,6 @@ msgstr "Verberg Niet Geselecteerde Curven"
 
 
 msgctxt "Operator"
-msgid "Cleanup"
-msgstr "Maak Schoon"
-
-
-msgctxt "Operator"
 msgid "Back"
 msgstr "Terug"
 
@@ -11064,11 +11059,6 @@ msgstr "Geluid"
 
 
 msgctxt "Operator"
-msgid "Rename..."
-msgstr "Hernoem..."
-
-
-msgctxt "Operator"
 msgid "Fit"
 msgstr "Passend"
 
@@ -11120,6 +11110,11 @@ msgstr "Maak Sleutelframes Leeg..."
 msgctxt "Operator"
 msgid "Interactive Mirror"
 msgstr "Interactieve Spiegel"
+
+
+msgctxt "Operator"
+msgid "Rename..."
+msgstr "Hernoem..."
 
 
 msgctxt "Operator"
@@ -11646,16 +11641,6 @@ msgstr "Op Geselecteerde Sleutelframes"
 
 msgid "Mirror Vertices"
 msgstr "Spiegel Punten"
-
-
-msgctxt "Operator"
-msgid "Delete Segment"
-msgstr "Verwijder Segment"
-
-
-msgctxt "Operator"
-msgid "Delete Point"
-msgstr "Verwijder Punt"
 
 
 msgctxt "Operator"

@@ -111,9 +111,10 @@ static void restore_layers(Mesh &mesh, const LayerSnapshot &snapshot)
     MEM_SAFE_DELETE(mesh.sculpt_layers);
   }
   else {
-    mesh.sculpt_layers = static_cast<SculptLayer *>(
-        MEM_realloc_uninitialized(mesh.sculpt_layers, sizeof(SculptLayer) * new_len));
-    MutableSpan<SculptLayer>(mesh.sculpt_layers, new_len).copy_from(snapshot.layers.as_span());
+    SculptLayer *new_layers = MEM_new_array_uninitialized<SculptLayer>(new_len, __func__);
+    MutableSpan<SculptLayer>(new_layers, new_len).copy_from(snapshot.layers.as_span());
+    MEM_SAFE_DELETE(mesh.sculpt_layers);
+    mesh.sculpt_layers = new_layers;
   }
   mesh.sculpt_layers_len = new_len;
   mesh.active_layer_index = snapshot.active_layer_index;

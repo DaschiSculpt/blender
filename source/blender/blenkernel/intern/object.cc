@@ -1090,17 +1090,11 @@ static void object_blend_read_after_liblink(BlendLibReader *reader, ID *id)
      * empty placeholder is created for it by readfile code. Only some serious corruption of data
      * should be able to trigger this code nowadays. */
 
-    ob->type = OB_EMPTY;
-
-    if (ob->pose) {
-      /* This code is now executed after _all_ ID pointers have been lib-linked,so it's safe to do
-       * a proper cleanup. Further more, since user count of IDs is not done in read-code anymore,
-       * `BKE_pose_free_ex(ob->pose, false)` can be called (instead of
-       * `BKE_pose_free_ex(ob->pose)`), avoiding any access to other IDs altogether. */
-      BKE_pose_free_ex(ob->pose, false);
-      ob->pose = nullptr;
-      ob->mode &= ~OB_MODE_POSE;
-    }
+    /* This code is now executed after _all_ ID pointers have been lib-linked, so it's safe to do
+     * a proper cleanup. Further more, since user count of IDs is not done in read-code anymore,
+     * `BKE_pose_free_ex(ob->pose, false)` can be called (instead of
+     * `BKE_pose_free_ex(ob->pose)`), avoiding any access to other IDs altogether. */
+    BKE_object_missing_data_as_empty(ob, false);
 
     if (ob->id.lib) {
       BLO_reportf_wrap(reports,
@@ -1286,6 +1280,7 @@ IDTypeInfo IDType_ID_OB = {
     .foreach_working_space_color = object_foreach_working_space_color,
     .foreach_asset_weak_reference = nullptr,
     .owner_pointer_get = nullptr,
+    .foreach_embedded_id = nullptr,
 
     .blend_write = object_blend_write,
     .blend_read_data = object_blend_read_data,
@@ -1952,6 +1947,18 @@ bool BKE_object_data_is_in_editmode(const Object *ob, const ID *id)
     default:
       BLI_assert_unreachable();
       return false;
+  }
+}
+
+void BKE_object_missing_data_as_empty(Object *ob, const bool do_id_user)
+{
+  BLI_assert(ob->type != OB_EMPTY && !ob->data);
+  ob->type = OB_EMPTY;
+  ob->mode = OB_MODE_OBJECT;
+
+  if (ob->pose) {
+    BKE_pose_free_ex(ob->pose, do_id_user);
+    ob->pose = nullptr;
   }
 }
 
@@ -4697,7 +4704,7 @@ static KeyBlock *insert_lattkey(Main *bmain, Object *ob, const char *name, const
     kb = BKE_keyblock_add_ctime(key, name, false);
     if (!newkey) {
       KeyBlock *basekb = key->block.first();
-      kb->data = MEM_dupalloc_void(basekb->data);
+      kb->data = BKE_keyblock_data_copy(*basekb);
       kb->totelem = basekb->totelem;
     }
     else {
@@ -4737,7 +4744,7 @@ static KeyBlock *insert_curvekey(Main *bmain, Object *ob, const char *name, cons
     kb = BKE_keyblock_add_ctime(key, name, false);
     if (!newkey) {
       KeyBlock *basekb = key->block.first();
-      kb->data = MEM_dupalloc_void(basekb->data);
+      kb->data = BKE_keyblock_data_copy(*basekb);
       kb->totelem = basekb->totelem;
     }
     else {
@@ -4867,9 +4874,7 @@ bool BKE_object_shapekey_remove(Main *bmain, Object *ob, KeyBlock *kb)
     }
   }
 
-  if (kb->data) {
-    MEM_delete_void(kb->data);
-  }
+  MEM_delete(static_cast<float3 *>(kb->data));
   MEM_delete(kb);
 
   /* Unset active when all are freed. */

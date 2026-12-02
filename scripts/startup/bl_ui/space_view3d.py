@@ -1332,6 +1332,7 @@ class ShowHideMenu:
         layout = self.layout
 
         layout.operator("{:s}.reveal".format(self._operator_name))
+        layout.separator()
         layout.operator("{:s}.hide".format(self._operator_name), text="Hide Selected").unselected = False
         layout.operator("{:s}.hide".format(self._operator_name), text="Hide Unselected").unselected = True
 
@@ -1367,13 +1368,7 @@ class VIEW3D_MT_transform(VIEW3D_MT_transform_base, Menu):
         layout = self.layout
         layout.separator()
         if context.mode == 'EDIT_MESH':
-            layout.operator("mesh.circularize", text="To Circle")
-            layout.operator("mesh.flatten", text="Flatten")
             layout.operator("transform.shrink_fatten", text="Shrink/Fatten")
-            layout.operator("mesh.space_edge_loops_evenly", text="Space Edge Loops Evenly")
-            layout.operator("mesh.relax_edge_loops", text="Relax Edge Loops")
-            layout.operator("mesh.curve_edge_loops_between_selected", text="Curve Edge Loops Between Selected")
-            layout.operator("mesh.fit_edge_loops_to_annotation", text="Fit Edge Loops To Annotation")
             layout.operator("transform.skin_resize")
         elif context.mode in {'EDIT_CURVE', 'EDIT_GREASE_PENCIL', 'EDIT_CURVES', 'EDIT_POINTCLOUD'}:
             layout.operator("transform.transform", text="Radius").mode = 'CURVE_SHRINKFATTEN'
@@ -2006,6 +2001,21 @@ class VIEW3D_MT_edit_mesh_select_loops(Menu):
         layout.operator("mesh.region_to_loop", text="Boundary of Selected")
 
 
+class VIEW3D_MT_edit_mesh_loops(Menu):
+    bl_label = "Loops"
+
+    def draw(self, _context):
+        layout = self.layout
+
+        layout.operator("mesh.bridge_edge_loops", text="Bridge")
+        layout.operator("mesh.circularize", text="To Circle")
+        layout.operator("mesh.curve_edge_loops_between_selected", text="Curve Between Selected")
+        layout.operator("mesh.flatten", text="Flatten")
+        layout.operator("mesh.relax_edge_loops", text="Relax")
+        layout.operator("mesh.space_edge_loops_evenly", text="Space Evenly")
+        layout.operator("mesh.fit_edge_loops_to_annotation", text="Fit to Annotation")
+
+
 class VIEW3D_MT_select_edit_mesh(Menu):
     bl_label = "Select"
 
@@ -2193,8 +2203,8 @@ class VIEW3D_MT_edit_lattice_context_menu(Menu):
         layout = self.layout
 
         layout.menu("VIEW3D_MT_mirror")
-        layout.operator_menu_enum("lattice.flip", "axis")
         layout.menu("VIEW3D_MT_snap")
+        layout.operator_menu_enum("lattice.flip", "axis")
 
         layout.separator()
 
@@ -2621,7 +2631,7 @@ class VIEW3D_MT_curve_add(Menu):
         layout.separator()
 
         layout.operator("object.curves_empty_hair_add", text="Empty Hair", icon='CURVES_DATA')
-        # Greyed out here instead of the operator's poll function, see: #163934.
+        # Grayed out here instead of the operator's poll function, see: #163934.
         col = layout.column()
         col.enabled = _has_selected_object_type(context, {'MESH'})
         col.operator("object.quick_fur", text="Fur", icon='CURVES_DATA')
@@ -3080,10 +3090,6 @@ class VIEW3D_MT_object_rigid_body(Menu):
 
         layout.separator()
 
-        layout.operator("rigidbody.objects_remove", text="Remove")
-
-        layout.separator()
-
         layout.operator("rigidbody.shape_change", text="Change Shape")
         layout.operator("rigidbody.mass_calculate", text="Calculate Mass...")
         layout.operator("rigidbody.object_settings_copy", text="Copy from Active")
@@ -3093,6 +3099,10 @@ class VIEW3D_MT_object_rigid_body(Menu):
         layout.separator()
 
         layout.operator("rigidbody.connect", text="Connect")
+
+        layout.separator()
+
+        layout.operator("rigidbody.objects_remove", text="Remove", icon='X')
 
 
 class VIEW3D_MT_object_clear(Menu):
@@ -3163,7 +3173,7 @@ class VIEW3D_MT_object_context_menu(Menu):
 
             if not obj.data.dof.focus_object:
                 if view and view.camera == obj and view.region_3d.view_perspective == 'CAMERA':
-                    props = layout.operator("ui.eyedropper_depth", text="DOF Distance (Pick)")
+                    props = layout.operator("ui.eyedropper_depth", text="Pick DOF Distance")
                 else:
                     props = layout.operator("wm.context_modal_mouse", text="Adjust Focus Distance")
                     props.data_path_iter = "selected_editable_objects"
@@ -3331,6 +3341,8 @@ class VIEW3D_MT_object_context_menu(Menu):
         layout.menu("VIEW3D_MT_snap")
         layout.menu("VIEW3D_MT_object_parent")
         layout.operator_context = 'INVOKE_REGION_WIN'
+
+        layout.separator()
 
         if view and view.local_view:
             layout.operator("view3d.localview_remove_from")
@@ -3536,7 +3548,7 @@ class VIEW3D_MT_object_quick_effects(Menu):
     def draw(self, context):
         layout = self.layout
 
-        # NOTE: greying out the menu item would be better handled by the operator's poll function,
+        # NOTE: graying out the menu item would be better handled by the operator's poll function,
         # however `execute` changes the active object & selection (adding curves objects),
         # so a poll that checks for mesh objects fails on redo, see: #163934.
         col = layout.column()
@@ -4367,7 +4379,7 @@ class VIEW3D_MT_pose(Menu):
 
         layout.menu("VIEW3D_MT_transform_armature")
 
-        layout.menu("VIEW3D_MT_pose_transform")
+        layout.menu("VIEW3D_MT_pose_transform", text="Clear")
         layout.menu("VIEW3D_MT_pose_apply")
 
         layout.menu("VIEW3D_MT_snap")
@@ -4665,6 +4677,7 @@ class VIEW3D_MT_edit_mesh(Menu):
 
         layout.separator()
 
+        layout.menu("VIEW3D_MT_edit_mesh_loops")
         layout.menu("VIEW3D_MT_edit_mesh_merge", text="Merge")
         layout.menu("VIEW3D_MT_edit_mesh_split", text="Split")
         layout.operator_menu_enum("mesh.separate", "type")
@@ -4690,7 +4703,7 @@ class VIEW3D_MT_edit_mesh(Menu):
         layout.menu("VIEW3D_MT_edit_mesh_normals")
         layout.menu("VIEW3D_MT_edit_mesh_shading")
         layout.menu("VIEW3D_MT_edit_mesh_weights")
-        layout.operator("mesh.attribute_set")
+        layout.operator("mesh.attribute_set", text="Set Attribute...")
         layout.operator_menu_enum("mesh.sort_elements", "type", text="Sort Elements")
 
         layout.separator()
@@ -4700,7 +4713,7 @@ class VIEW3D_MT_edit_mesh(Menu):
 
         layout.separator()
 
-        layout.menu("VIEW3D_MT_edit_mesh_delete")
+        layout.menu("VIEW3D_MT_edit_mesh_delete", icon='X')
 
         layout.template_node_operator_asset_menu_items(catalog_path=self.bl_label)
 
@@ -4757,6 +4770,10 @@ class VIEW3D_MT_edit_mesh_context_menu(Menu):
 
             col.separator()
 
+            col.menu("VIEW3D_MT_edit_mesh_loops")
+
+            col.separator()
+
             col.operator("mesh.extrude_vertices_move", text="Extrude Vertices")
             col.operator("mesh.bevel", text="Bevel Vertices").affect = 'VERTICES'
 
@@ -4808,10 +4825,13 @@ class VIEW3D_MT_edit_mesh_context_menu(Menu):
 
             col.separator()
 
+            col.menu("VIEW3D_MT_edit_mesh_loops")
+
+            col.separator()
+
             col.operator("mesh.extrude_edges_move", text="Extrude Edges")
             col.operator("mesh.bevel", text="Bevel Edges").affect = 'EDGES'
-            if selected_edges_len >= 2:
-                col.operator("mesh.bridge_edge_loops")
+
             if selected_edges_len >= 1:
                 col.operator("mesh.edge_face_add", text="New Face from Edges")
             if selected_edges_len >= 2:
@@ -4878,15 +4898,16 @@ class VIEW3D_MT_edit_mesh_context_menu(Menu):
 
             col.separator()
 
+            col.menu("VIEW3D_MT_edit_mesh_loops")
+
+            col.separator()
+
             col.operator("view3d.edit_mesh_extrude_move_normal", text="Extrude Faces")
             col.operator("view3d.edit_mesh_extrude_move_shrink_fatten", text="Extrude Faces Along Normals")
             col.operator("mesh.extrude_faces_move", text="Extrude Individual Faces")
 
             col.operator("mesh.inset")
             col.operator("mesh.poke")
-
-            if selected_faces_len >= 2:
-                col.operator("mesh.bridge_edge_loops", text="Bridge Faces")
 
             col.separator()
 
@@ -5025,7 +5046,6 @@ class VIEW3D_MT_edit_mesh_edges(Menu):
 
         layout.operator("mesh.extrude_edges_move", text="Extrude Edges")
         layout.operator("mesh.bevel", text="Bevel Edges").affect = 'EDGES'
-        layout.operator("mesh.bridge_edge_loops")
         layout.operator("mesh.screw")
 
         layout.separator()
@@ -5402,8 +5422,8 @@ def draw_curve(self, _context):
 
     layout.separator()
 
+    layout.operator("curve.duplicate_move", text="Duplicate", icon='DUPLICATE')
     layout.operator("curve.spin")
-    layout.operator("curve.duplicate_move", icon='DUPLICATE')
 
     layout.separator()
 
@@ -5505,7 +5525,10 @@ class VIEW3D_MT_edit_curve_context_menu(Menu):
         layout.operator("curve.subdivide")
         layout.operator("curve.extrude_move")
         layout.operator("curve.make_segment")
-        layout.operator("curve.duplicate_move", icon='DUPLICATE')
+
+        layout.separator()
+
+        layout.operator("curve.duplicate_move", text="Duplicate", icon='DUPLICATE')
 
         layout.separator()
 
@@ -5539,12 +5562,12 @@ class VIEW3D_MT_edit_curve_context_menu(Menu):
         layout.separator()
 
         # Remove
+        layout.operator("curve.separate")
         layout.operator("curve.split")
         layout.operator("curve.decimate")
-        layout.operator("curve.separate")
         layout.operator("curve.dissolve_verts")
-        layout.operator("curve.delete", text="Delete Segment").type = 'SEGMENT'
-        layout.operator("curve.delete", text="Delete Point").type = 'VERT'
+        layout.operator("curve.delete", text="Delete Segments").type = 'SEGMENT'
+        layout.operator("curve.delete", text="Delete Points", icon='X').type = 'VERT'
 
 
 class VIEW3D_MT_edit_curve_delete(Menu):
@@ -5694,7 +5717,7 @@ class VIEW3D_MT_edit_font_context_menu(Menu):
 
         layout.separator()
 
-        layout.menu("VIEW3D_MT_edit_font")
+        layout.menu("VIEW3D_MT_edit_font", icon='X')
 
 
 class VIEW3D_MT_edit_meta(Menu):
@@ -5726,6 +5749,7 @@ class VIEW3D_MT_edit_meta_showhide(Menu):
         layout = self.layout
 
         layout.operator("mball.reveal_metaelems")
+        layout.separator()
         layout.operator("mball.hide_metaelems", text="Hide Selected").unselected = False
         layout.operator("mball.hide_metaelems", text="Hide Unselected").unselected = True
 
@@ -5768,14 +5792,19 @@ class VIEW3D_MT_edit_armature(Menu):
 
         layout.separator()
 
+        layout.operator("armature.subdivide", text="Subdivide")
         layout.operator("armature.extrude_move")
         layout.operator("armature.click_extrude")
-
         if arm.use_mirror_x:
             layout.operator("armature.extrude_forked")
 
+        layout.separator()
+
         layout.operator("armature.duplicate_move", icon='DUPLICATE')
-        layout.operator("armature.duplicate_rename")
+        layout.operator("armature.duplicate_rename", text="Duplicate and Rename...")
+
+        layout.separator()
+
         layout.operator("armature.fill")
 
         layout.separator()
@@ -5785,7 +5814,6 @@ class VIEW3D_MT_edit_armature(Menu):
 
         layout.separator()
 
-        layout.operator("armature.subdivide", text="Subdivide")
         layout.operator("armature.switch_direction", text="Switch Direction")
 
         layout.separator()
@@ -5798,9 +5826,6 @@ class VIEW3D_MT_edit_armature(Menu):
         layout.operator_context = 'INVOKE_DEFAULT'
         layout.operator("armature.move_to_collection", text="Move to Bone Collection")
         layout.menu("VIEW3D_MT_bone_collections")
-
-        layout.separator()
-
         layout.menu("VIEW3D_MT_edit_armature_parent")
 
         layout.separator()
@@ -5809,7 +5834,7 @@ class VIEW3D_MT_edit_armature(Menu):
 
         layout.separator()
 
-        layout.menu("VIEW3D_MT_edit_armature_delete")
+        layout.menu("VIEW3D_MT_edit_armature_delete", icon='X')
 
 
 class VIEW3D_MT_armature_context_menu(Menu):
@@ -5824,11 +5849,14 @@ class VIEW3D_MT_armature_context_menu(Menu):
         layout.operator_context = 'INVOKE_REGION_WIN'
 
         # Add
-        layout.operator("armature.subdivide", text="Subdivide")
-        layout.operator("armature.duplicate_move", text="Duplicate", icon='DUPLICATE')
         layout.operator("armature.extrude_move")
         if arm.use_mirror_x:
             layout.operator("armature.extrude_forked")
+        layout.operator("armature.subdivide", text="Subdivide")
+
+        layout.separator()
+
+        layout.operator("armature.duplicate_move", text="Duplicate", icon='DUPLICATE')
 
         layout.separator()
 
@@ -5998,25 +6026,27 @@ class VIEW3D_MT_edit_greasepencil(Menu):
 
         layout.separator()
 
-        layout.operator("grease_pencil.duplicate_move", text="Duplicate", icon='DUPLICATE')
-
-        layout.separator()
-
-        layout.operator("grease_pencil.stroke_split", text="Split")
         layout.operator("grease_pencil.copy", text="Copy", icon='COPYDOWN')
         layout.operator("grease_pencil.paste", text="Paste", icon='PASTEDOWN').type = 'ACTIVE'
         layout.operator("grease_pencil.paste", text="Paste by Layer").type = 'LAYER'
 
         layout.separator()
 
-        layout.menu("VIEW3D_MT_edit_greasepencil_showhide")
-        layout.operator_menu_enum("grease_pencil.separate", "mode", text="Separate")
-        layout.menu("VIEW3D_MT_edit_greasepencil_cleanup")
-        layout.operator("grease_pencil.outline", text="Outline")
+        layout.operator("grease_pencil.duplicate_move", text="Duplicate", icon='DUPLICATE')
 
         layout.separator()
 
-        layout.menu("VIEW3D_MT_edit_greasepencil_delete")
+        layout.operator("grease_pencil.stroke_split", text="Split")
+        layout.operator_menu_enum("grease_pencil.separate", "mode", text="Separate")
+
+        layout.separator()
+
+        layout.menu("VIEW3D_MT_edit_greasepencil_showhide")
+        layout.menu("VIEW3D_MT_edit_greasepencil_cleanup")
+
+        layout.separator()
+
+        layout.menu("VIEW3D_MT_edit_greasepencil_delete", icon='X')
 
         layout.template_node_operator_asset_menu_items(catalog_path=self.bl_label)
 
@@ -6127,14 +6157,16 @@ class VIEW3D_MT_edit_curves(Menu):
         layout.separator()
 
         layout.operator("curves.duplicate_move", icon='DUPLICATE')
-        layout.operator("curves.extrude_move")
 
         layout.separator()
 
-        layout.operator("curves.attribute_set")
         layout.operator_menu_enum("curves.curve_type_set", "type")
         layout.operator("curves.cyclic_toggle")
         layout.template_node_operator_asset_menu_items(catalog_path=self.bl_label)
+
+        layout.separator()
+
+        layout.operator("curves.attribute_set", text="Set Attribute...")
 
         layout.separator()
 
@@ -9561,6 +9593,7 @@ classes = (
     VIEW3D_MT_edit_mesh_select_mode,
     VIEW3D_MT_edit_mesh_select_linked,
     VIEW3D_MT_edit_mesh_select_loops,
+    VIEW3D_MT_edit_mesh_loops,
     VIEW3D_MT_edit_mesh_extrude,
     VIEW3D_MT_edit_mesh_vertices,
     VIEW3D_MT_edit_mesh_edges,

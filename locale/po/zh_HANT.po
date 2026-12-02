@@ -1,9 +1,9 @@
 
 msgid ""
 msgstr ""
-"Project-Id-Version: Blender 5.4.0 Alpha (b'023dcaed86e9')\n"
+"Project-Id-Version: Blender 5.4.0 Alpha (b'62e45a516c66')\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-16 11:03+0000\n"
+"POT-Creation-Date: 2026-11-30 08:37+0000\n"
 "PO-Revision-Date: 2026-10-23 06:12+0000\n"
 "Last-Translator: 游博凱 <augustus85918@gmail.com>\n"
 "Language-Team: Chinese (Traditional Han script) <https://translate.blender.org/projects/blender-ui/ui/zh_Hant/>\n"
@@ -21275,6 +21275,10 @@ msgid "6.1 Surround"
 msgstr "6.1 環繞聲"
 
 
+msgid "Track Index"
+msgstr "軌道索引"
+
+
 msgid "Caching"
 msgstr "快取處理"
 
@@ -26340,64 +26344,56 @@ msgid "Material slot name"
 msgstr "材質槽名稱"
 
 
+msgid "Sample"
+msgstr "取樣"
+
+
 msgid "Write"
 msgstr "寫入"
-
-
-msgid "Viewpoint"
-msgstr "視點"
-
-
-msgid "Navigation"
-msgstr "導覽"
 
 
 msgid "Primitives"
 msgstr "原形"
 
 
-msgid "Align View"
-msgstr "對齊檢視"
-
-
 msgid "Import"
 msgstr "匯入"
 
 
-msgid "Align View to Active"
-msgstr "對齊檢視至作用項"
+msgid "Pivot Point"
+msgstr "樞紐點"
 
 
-msgid "View Regions"
-msgstr "檢視範圍"
+msgid "Snap"
+msgstr "吸附"
 
 
-msgid "Select More/Less"
-msgstr "選取更多/更少"
+msgid "Proportional Editing Falloff"
+msgstr "比例化編輯衰落"
 
 
-msgid "Select Similar"
-msgstr "選取相似者"
+msgid "Mask Edit"
+msgstr "遮罩編輯"
+
+
+msgid "Automasking"
+msgstr "自動遮罩"
+
+
+msgid "Face Sets Edit"
+msgstr "面集編輯"
 
 
 msgid "Utilities"
 msgstr "效用"
 
 
-msgid "Select All by Trait"
-msgstr "依特徵全選"
+msgid "Vertex Group Locks"
+msgstr "頂點群組鎖定"
 
 
 msgid "Deprecated"
 msgstr "已棄用"
-
-
-msgid "Select Linked"
-msgstr "選取連結項"
-
-
-msgid "Select Loops"
-msgstr "選取迴圈"
 
 
 msgid "Math"
@@ -26416,8 +26412,56 @@ msgid "Render Preview"
 msgstr "算繪預覽"
 
 
-msgid "Sample"
-msgstr "取樣"
+msgid "Mirror"
+msgstr "鏡像"
+
+
+msgid "UV Mapping"
+msgstr "UV 映射處理"
+
+
+msgid "Local View"
+msgstr "區域檢視"
+
+
+msgid "Viewpoint"
+msgstr "視點"
+
+
+msgid "Navigation"
+msgstr "導覽"
+
+
+msgid "Align View"
+msgstr "對齊檢視"
+
+
+msgid "Align View to Active"
+msgstr "對齊檢視至作用項"
+
+
+msgid "View Regions"
+msgstr "檢視範圍"
+
+
+msgid "Select More/Less"
+msgstr "選取更多/更少"
+
+
+msgid "Select Similar"
+msgstr "選取相似者"
+
+
+msgid "Select All by Trait"
+msgstr "依特徵全選"
+
+
+msgid "Select Linked"
+msgstr "選取連結項"
+
+
+msgid "Select Loops"
+msgstr "選取迴圈"
 
 
 msgid "Stroke"
@@ -26426,6 +26470,14 @@ msgstr "筆觸"
 
 msgid "Assign Material"
 msgstr "指派材質"
+
+
+msgid "Linked"
+msgstr "已連結"
+
+
+msgid "Layout"
+msgstr "配置"
 
 
 msgid "Metaball"
@@ -26440,12 +26492,24 @@ msgid "Light Probe"
 msgstr "燈光採樣器"
 
 
+msgid "Adjust"
+msgstr "調整"
+
+
 msgid "Add Image"
 msgstr "新增影像"
 
 
 msgid "Relations"
 msgstr "關係"
+
+
+msgid "Keying"
+msgstr "鍵處理"
+
+
+msgid "Tracking"
+msgstr "跟蹤"
 
 
 msgid "Rigid Body"
@@ -26472,6 +26536,10 @@ msgid "Clean Up"
 msgstr "清理"
 
 
+msgid "Creative"
+msgstr "創意"
+
+
 msgid "Asset"
 msgstr "素材"
 
@@ -26488,20 +26556,8 @@ msgid "Link/Transfer Data"
 msgstr "連結/傳輸資料"
 
 
-msgid "Linked"
-msgstr "已連結"
-
-
-msgid "Layout"
-msgstr "配置"
-
-
 msgid "Hooks"
 msgstr "鉤"
-
-
-msgid "Vertex Group Locks"
-msgstr "頂點群組鎖定"
 
 
 msgid "Trim/Add"
@@ -26520,10 +26576,6 @@ msgid "Random Mask"
 msgstr "隨機遮罩"
 
 
-msgid "Adjust"
-msgstr "調整"
-
-
 msgid "Clear Transform"
 msgstr "清除變換"
 
@@ -26532,16 +26584,8 @@ msgid "In-Betweens"
 msgstr "內部之間"
 
 
-msgid "Keying"
-msgstr "鍵處理"
-
-
 msgid "Propagate"
 msgstr "增生"
-
-
-msgid "Tracking"
-msgstr "跟蹤"
 
 
 msgid "Bone Collections"
@@ -26562,10 +26606,6 @@ msgstr "啟用骨骼設定"
 
 msgid "Disable Bone Options"
 msgstr "停用骨骼設定"
-
-
-msgid "Creative"
-msgstr "創意"
 
 
 msgid "Mesh Select Mode"
@@ -26596,48 +26636,12 @@ msgid "Bone Roll"
 msgstr "骨骼滾動"
 
 
-msgid "Pivot Point"
-msgstr "樞紐點"
-
-
-msgid "Snap"
-msgstr "吸附"
-
-
-msgid "Proportional Editing Falloff"
-msgstr "比例化編輯衰落"
-
-
-msgid "Mask Edit"
-msgstr "遮罩編輯"
-
-
-msgid "Automasking"
-msgstr "自動遮罩"
-
-
-msgid "Face Sets Edit"
-msgstr "面集編輯"
-
-
 msgid "Gizmo"
 msgstr "操縱器"
 
 
-msgid "Mirror"
-msgstr "鏡像"
-
-
 msgid "Instances"
 msgstr "實例化"
-
-
-msgid "UV Mapping"
-msgstr "UV 映射處理"
-
-
-msgid "Local View"
-msgstr "區域檢視"
 
 
 msgid "Keyframe Insert Pie"
@@ -48716,10 +48720,6 @@ msgid "Remove original faces"
 msgstr "移除原始面"
 
 
-msgid "Track Index"
-msgstr "軌道索引"
-
-
 msgctxt "Operator"
 msgid "Sync Action Length"
 msgstr "同步動作長度"
@@ -52203,6 +52203,10 @@ msgid "Nested"
 msgstr "巢狀"
 
 
+msgid "Rename"
+msgstr "重新命名"
+
+
 msgctxt "Operator"
 msgid "Deselect Objects"
 msgstr "取消選取物件"
@@ -52322,10 +52326,6 @@ msgstr "新增偽使用者"
 
 msgid "Clear Fake User"
 msgstr "清除偽使用者"
-
-
-msgid "Rename"
-msgstr "重新命名"
 
 
 msgid "New ID"
@@ -61140,6 +61140,54 @@ msgid "Palette Splines"
 msgstr "調色盤雲型線"
 
 
+msgid "Active Tool"
+msgstr "作用中工具"
+
+
+msgid "View Lock"
+msgstr "視圖鎖定"
+
+
+msgid "Shadow Settings"
+msgstr "陰影設定"
+
+
+msgid "SSAO Settings"
+msgstr "SSAO 設定"
+
+
+msgid "Cavity"
+msgstr "坑腔"
+
+
+msgid "Render Pass"
+msgstr "算繪通道"
+
+
+msgid "Overlays"
+msgstr "疊層"
+
+
+msgid "Guides"
+msgstr "引導"
+
+
+msgid "Viewer Node"
+msgstr "檢視器節點"
+
+
+msgid "Motion Tracking"
+msgstr "運動跟蹤"
+
+
+msgid "Mesh Edit Mode"
+msgstr "網格編輯模式"
+
+
+msgid "Measurement"
+msgstr "測量"
+
+
 msgid "Curve Edit Mode"
 msgstr "曲線編輯模式"
 
@@ -61158,10 +61206,6 @@ msgstr "筆觸放置"
 
 msgid "Drawing Plane"
 msgstr "描繪平面"
-
-
-msgid "Guides"
-msgstr "引導"
 
 
 msgid "Grease Pencil Options"
@@ -61214,50 +61258,6 @@ msgstr "glTF"
 
 msgid "glTF Animations"
 msgstr "glTF 動畫"
-
-
-msgid "Active Tool"
-msgstr "作用中工具"
-
-
-msgid "View Lock"
-msgstr "視圖鎖定"
-
-
-msgid "Shadow Settings"
-msgstr "陰影設定"
-
-
-msgid "SSAO Settings"
-msgstr "SSAO 設定"
-
-
-msgid "Cavity"
-msgstr "坑腔"
-
-
-msgid "Render Pass"
-msgstr "算繪通道"
-
-
-msgid "Overlays"
-msgstr "疊層"
-
-
-msgid "Viewer Node"
-msgstr "檢視器節點"
-
-
-msgid "Motion Tracking"
-msgstr "運動跟蹤"
-
-
-msgid "Mesh Edit Mode"
-msgstr "網格編輯模式"
-
-
-msgid "Measurement"
-msgstr "測量"
 
 
 msgid "Import Settings"
@@ -82300,8 +82300,8 @@ msgstr "插補模式"
 
 
 msgctxt "Operator"
-msgid "Easing Mode"
-msgstr "緩動模式"
+msgid "Easing Type"
+msgstr "緩動類型"
 
 
 msgctxt "Operator"
@@ -82413,11 +82413,6 @@ msgstr "排序依據"
 
 msgid "Folders"
 msgstr "資料夾"
-
-
-msgctxt "Operator"
-msgid "Cleanup"
-msgstr "清理"
 
 
 msgctxt "Operator"
@@ -82590,11 +82585,6 @@ msgstr "平滑（高斯）"
 msgctxt "Operator"
 msgid "Smooth (Legacy)"
 msgstr "平滑（舊式）"
-
-
-msgctxt "Operator"
-msgid "Easing Type"
-msgstr "緩動類型"
 
 
 msgid "Drivers:"
@@ -82948,11 +82938,6 @@ msgstr "下移"
 
 
 msgctxt "Operator"
-msgid "Rename..."
-msgstr "重新命名..."
-
-
-msgctxt "Operator"
 msgid "Track Ordering"
 msgstr "軌道排序"
 
@@ -82960,11 +82945,6 @@ msgstr "軌道排序"
 msgctxt "Operator"
 msgid "Add Above Selected"
 msgstr "新增至所選之上"
-
-
-msgctxt "Operator"
-msgid "Linked Duplicate"
-msgstr "連結複本"
 
 
 msgctxt "Operator"
@@ -83355,11 +83335,6 @@ msgstr "互動式鏡像"
 
 
 msgctxt "Operator"
-msgid "Change Path/Files"
-msgstr "更改路徑/檔案"
-
-
-msgctxt "Operator"
 msgid "Swap Data"
 msgstr "交換資料"
 
@@ -83367,6 +83342,11 @@ msgstr "交換資料"
 msgctxt "Operator"
 msgid "Copy to Selected Strips..."
 msgstr "複製至所選片段..."
+
+
+msgctxt "Operator"
+msgid "Rename..."
+msgstr "重新命名..."
 
 
 msgid "Raw"
@@ -83525,13 +83505,13 @@ msgid "Remove Gaps (All)"
 msgstr "移除間隙 (全部)"
 
 
-msgid "Add Transition"
-msgstr "新增過渡"
-
-
 msgctxt "Operator"
 msgid "Toggle Meta"
 msgstr "切換 Meta"
+
+
+msgid "Add Transition"
+msgstr "新增過渡"
 
 
 msgid "Custom Proxy"
@@ -85656,16 +85636,6 @@ msgstr "點"
 
 
 msgctxt "Operator"
-msgid "Delete Segment"
-msgstr "刪除分段"
-
-
-msgctxt "Operator"
-msgid "Delete Point"
-msgstr "刪除點"
-
-
-msgctxt "Operator"
 msgid "Copyright ©"
 msgstr "版權所有 ©"
 
@@ -85960,11 +85930,6 @@ msgstr "刪除邊線"
 
 
 msgctxt "Operator"
-msgid "Bridge Faces"
-msgstr "橋接面"
-
-
-msgctxt "Operator"
 msgid "Delete Faces"
 msgstr "刪除面"
 
@@ -86247,13 +86212,13 @@ msgstr "複製素材..."
 
 
 msgctxt "Operator"
-msgid "Delete Asset"
-msgstr "刪除素材"
+msgid "Save As Asset..."
+msgstr "另存為素材..."
 
 
 msgctxt "Operator"
-msgid "Save As Asset..."
-msgstr "另存為素材..."
+msgid "Delete Asset"
+msgstr "刪除素材"
 
 
 msgid "UV Map Needed"
@@ -95910,8 +95875,8 @@ msgid "Color of the material"
 msgstr "材質色彩"
 
 
-msgid "Diffuse Roughness"
-msgstr "漫射粗糙度"
+msgid "Transmission Depth"
+msgstr "穿透深度"
 
 
 msgid "Subsurface Weight"
@@ -95920,6 +95885,30 @@ msgstr "次表面權重"
 
 msgid "Subsurface Radius"
 msgstr "次表面半徑"
+
+
+msgid "Coat Weight"
+msgstr "塗層權重"
+
+
+msgid "Coat Roughness"
+msgstr "塗層粗糙度"
+
+
+msgid "Coat IOR"
+msgstr "塗層 IOR"
+
+
+msgid "Emission Color"
+msgstr "發光色"
+
+
+msgid "Subsurface"
+msgstr "次表面"
+
+
+msgid "Diffuse Roughness"
+msgstr "漫射粗糙度"
 
 
 msgid "Subsurface Scale"
@@ -95938,28 +95927,12 @@ msgid "Anisotropic Rotation"
 msgstr "各向異性旋轉"
 
 
-msgid "Coat Weight"
-msgstr "塗層權重"
-
-
-msgid "Coat Roughness"
-msgstr "塗層粗糙度"
-
-
-msgid "Coat IOR"
-msgstr "塗層 IOR"
-
-
 msgid "Coat Normal"
 msgstr "塗層法線"
 
 
 msgid "Sheen Weight"
 msgstr "光澤權重"
-
-
-msgid "Emission Color"
-msgstr "發光色"
 
 
 msgctxt "NodeTree"
@@ -95984,10 +95957,6 @@ msgstr "發光強度"
 
 msgid "IOR Level"
 msgstr "IOR 等級"
-
-
-msgid "Subsurface"
-msgstr "次表面"
 
 
 msgid "Sheen"
@@ -96105,10 +96074,6 @@ msgstr "光澤深度"
 
 msgid "Transparent Depth"
 msgstr "透明深度"
-
-
-msgid "Transmission Depth"
-msgstr "穿透深度"
 
 
 msgid "Portal Depth"

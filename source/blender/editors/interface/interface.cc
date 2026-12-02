@@ -2840,11 +2840,9 @@ bool button_is_unit(const Button *but)
     return false;
   }
 
-  if (unit->system == USER_UNIT_NONE) {
-    /* These types have units irrespective of scene units. */
-    if (!ELEM(unit_type, PROP_UNIT_ROTATION, PROP_UNIT_TIME_ABSOLUTE)) {
-      return false;
-    }
+  /* The natural system (#USER_UNIT_NONE) only has units that don't depend on the scene. */
+  if (!BKE_unit_system_has_type(unit->system, RNA_SUBTYPE_UNIT_VALUE(unit_type))) {
+    return false;
   }
 
   return true;
@@ -6965,6 +6963,11 @@ std::string button_get_link(const Button *button, bContext *C)
 #else
   return "";
 #endif
+}
+
+void menutypes_ui()
+{
+  template_id_menu();
 }
 
 /** \} */

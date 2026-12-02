@@ -1,18 +1,18 @@
 
 msgid ""
 msgstr ""
-"Project-Id-Version: Blender 5.4.0 Alpha (b'023dcaed86e9')\n"
+"Project-Id-Version: Blender 5.4.0 Alpha (b'62e45a516c66')\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-16 11:03+0000\n"
-"PO-Revision-Date: 2025-07-23 14:56+0000\n"
-"Last-Translator: Anonymous <noreply@weblate.org>\n"
+"POT-Creation-Date: 2026-11-30 08:37+0000\n"
+"PO-Revision-Date: 2026-11-26 23:21+0000\n"
+"Last-Translator: Domspodar <domjotebit@gmail.com>\n"
 "Language-Team: Serbian (Latin script) <https://translate.blender.org/projects/blender-ui/ui/sr_Latn/>\n"
 "Language: sr@latin\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=3; plural=n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2;\n"
-"X-Generator: Weblate 5.12.1"
+"X-Generator: Weblate 2026.6.1"
 
 
 msgid "Valid"
@@ -8470,20 +8470,12 @@ msgid "Material slot name"
 msgstr "Naziv slota materijala"
 
 
-msgid "Navigation"
-msgstr "Navigacija"
-
-
-msgid "Align View"
-msgstr "Poravnaj pogled"
-
-
 msgid "Import"
 msgstr "Uvoz"
 
 
-msgid "Select Linked"
-msgstr "Izaberi povezano"
+msgid "Snap"
+msgstr "Lepljenje"
 
 
 msgid "Math"
@@ -8494,8 +8486,36 @@ msgid "UV"
 msgstr "UV"
 
 
+msgid "Mirror"
+msgstr "Ogledalo"
+
+
+msgid "UV Mapping"
+msgstr "UV Mapiranje"
+
+
+msgid "Local View"
+msgstr "Lokalni pogled"
+
+
+msgid "Navigation"
+msgstr "Navigacija"
+
+
+msgid "Align View"
+msgstr "Poravnaj pogled"
+
+
+msgid "Select Linked"
+msgstr "Izaberi povezano"
+
+
 msgid "Stroke"
 msgstr "Potez"
+
+
+msgid "Linked"
+msgstr "Povezano"
 
 
 msgid "Metaball"
@@ -8508,6 +8528,14 @@ msgstr "Svetlost"
 
 msgid "Relations"
 msgstr "Odnosi"
+
+
+msgid "Keying"
+msgstr "Zbirka tastera"
+
+
+msgid "Tracking"
+msgstr "Praćenje"
 
 
 msgid "Rigid Body"
@@ -8530,10 +8558,6 @@ msgid "Show/Hide"
 msgstr "Prikaži/sakrij"
 
 
-msgid "Linked"
-msgstr "Povezano"
-
-
 msgid "Hooks"
 msgstr "Udice"
 
@@ -8546,16 +8570,8 @@ msgid "In-Betweens"
 msgstr "U međuvremenu"
 
 
-msgid "Keying"
-msgstr "Zbirka tastera"
-
-
 msgid "Propagate"
 msgstr "Prenesi"
-
-
-msgid "Tracking"
-msgstr "Praćenje"
 
 
 msgid "Names"
@@ -8588,22 +8604,6 @@ msgstr "Specijalni znaci"
 
 msgid "Bone Roll"
 msgstr "Rolna kostiju"
-
-
-msgid "Snap"
-msgstr "Lepljenje"
-
-
-msgid "Mirror"
-msgstr "Ogledalo"
-
-
-msgid "UV Mapping"
-msgstr "UV Mapiranje"
-
-
-msgid "Local View"
-msgstr "Lokalni pogled"
 
 
 msgid "Basic"
@@ -16392,6 +16392,10 @@ msgid "Set Action"
 msgstr "Nova akcija"
 
 
+msgid "Rename"
+msgstr "Preimenuj"
+
+
 msgctxt "Operator"
 msgid "Expand/Collapse All"
 msgstr "Proširi/skupi sve"
@@ -16420,10 +16424,6 @@ msgstr "Dodaj lažnog korisnika"
 
 msgid "Clear Fake User"
 msgstr "Obriši lažnog korisnika"
-
-
-msgid "Rename"
-msgstr "Preimenuj"
 
 
 msgid "Reload"
@@ -19016,12 +19016,12 @@ msgid "Restrict"
 msgstr "Ograniči"
 
 
-msgid "Transform Orientations"
-msgstr "Transformacija orijentacija"
-
-
 msgid "Motion Tracking"
 msgstr "Praćenje pokreta"
+
+
+msgid "Transform Orientations"
+msgstr "Transformacija orijentacija"
 
 
 msgid "Bone Constraints"
@@ -25241,4 +25241,8 @@ msgstr "Zbirka poza"
 
 msgid "Import-Export"
 msgstr "Uvoz-izvoz"
+
+
+msgid "Replace Length"
+msgstr "Zameni dužinu"
 
