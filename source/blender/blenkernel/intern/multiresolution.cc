@@ -2223,13 +2223,20 @@ void subdivide_grids(const int lvl,
       for (const int face_idx : range) {
         const Span<int> face_verts = corner_verts.slice(faces[face_idx]);
         const int out_idx = out_offsets[face_idx];
-        T sum = T(0.0f);
-
-        for (const int vert : face_verts) {
-          sum += in_attr[in_vert_offsets[vert]];
+        if (face_verts.size() == 4) {
+          out_attr[out_idx] = (in_attr[in_vert_offsets[face_verts[0]]] +
+                               in_attr[in_vert_offsets[face_verts[1]]] +
+                               in_attr[in_vert_offsets[face_verts[2]]] +
+                               in_attr[in_vert_offsets[face_verts[3]]]) *
+                              0.25f;
         }
-
-        out_attr[out_idx] = sum / float(face_verts.size());
+        else {
+          T sum = T(0.0f);
+          for (const int vert : face_verts) {
+            sum += in_attr[in_vert_offsets[vert]];
+          }
+          out_attr[out_idx] = sum / float(face_verts.size());
+        }
       }
     });
 
@@ -2280,10 +2287,10 @@ void subdivide_grids(const int lvl,
 
   threading::parallel_for(
       IndexRange(base_topo.faces_num), grain_size, [&](const IndexRange range) {
-        Array<T> bot_buf(in_size + 2);
-        Array<T> top_buf(in_size + 2);
-        Array<T> left_buf(in_size + 2);
-        Array<T> right_buf(in_size + 2);
+        Array<T, 64> bot_buf(in_size + 2);
+        Array<T, 64> top_buf(in_size + 2);
+        Array<T, 64> left_buf(in_size + 2);
+        Array<T, 64> right_buf(in_size + 2);
 
         for (const int face_idx : range) {
           Span<T> grid = in_attr.slice(in_face_offsets[face_idx], in_size_sq);
@@ -2379,6 +2386,7 @@ void subdivide_borders(const int lvl,
                        const InPolicy in_edge_offsets,
                        const InPolicy in_face_offsets,
                        const OutPolicy out_offsets,
+                       const OutPolicy out_face_offsets,
                        const Span<T> in_attr,
                        const MutableSpan<T> out_attr)
 {
@@ -2396,32 +2404,14 @@ void subdivide_borders(const int lvl,
       for (const int edge_idx : range) {
         const int2 edge = edges[edge_idx];
         const Span<int> edge_faces = edge_to_faces[edge_idx];
+        const T v1 = in_attr[in_vert_offsets[edge[0]]];
+        const T v2 = in_attr[in_vert_offsets[edge[1]]];
         if (edge_faces.size() == 1) {
-          out_attr[out_offsets[edge_idx]] = (in_attr[in_vert_offsets[edge[0]]] +
-                                             in_attr[in_vert_offsets[edge[1]]]) *
-                                            0.5f;
+          out_attr[out_offsets[edge_idx]] = (v1 + v2) * 0.5f;
         }
         else {
-          const int face1 = edge_to_faces[edge_idx][0];
-          const int face2 = edge_to_faces[edge_idx][1];
-          const IndexRange face1_range = faces[face1];
-          const IndexRange face2_range = faces[face2];
-          T center1 = T(0.0f);
-          T center2 = T(0.0f);
-
-          for (const int corner_vert : corner_verts.slice(face1_range)) {
-            center1 += in_attr[in_vert_offsets[corner_vert]];
-          }
-          center1 /= float(face1_range.size());
-
-          for (const int corner_vert : corner_verts.slice(face2_range)) {
-            center2 += in_attr[in_vert_offsets[corner_vert]];
-          }
-          center2 /= float(face2_range.size());
-
-          const T v1 = in_attr[in_vert_offsets[edge[0]]];
-          const T v2 = in_attr[in_vert_offsets[edge[1]]];
-
+          const T center1 = out_attr[out_face_offsets[edge_faces[0]]];
+          const T center2 = out_attr[out_face_offsets[edge_faces[1]]];
           out_attr[out_offsets[edge_idx]] = (v1 + v2 + center1 + center2) * 0.25f;
         }
       }
@@ -2429,81 +2419,84 @@ void subdivide_borders(const int lvl,
     return;
   }
 
-  threading::parallel_for(IndexRange(base_topo.edges_num), 1024, [&](const IndexRange range) {
-    Array<T> top_side(in_size + 2);
-    Array<T> bot_side(in_size + 2);
+  const int grain_size = std::max(1, 4096 / out_size);
 
-    for (const int edge_idx : range) {
-      const int2 edge = edges[edge_idx];
-      const Span<T> inner_edge = in_attr.slice(in_edge_offsets[edge_idx], in_size);
-      MutableSpan<T> r_edge_out = out_attr.slice(out_offsets[edge_idx], out_size);
+  threading::parallel_for(
+      IndexRange(base_topo.edges_num), grain_size, [&](const IndexRange range) {
+        Array<T, 64> top_side(in_size + 2);
+        Array<T, 64> bot_side(in_size + 2);
 
-      const Span<int> adj_faces = edge_to_faces[edge_idx];
+        for (const int edge_idx : range) {
+          const int2 edge = edges[edge_idx];
+          const Span<T> inner_edge = in_attr.slice(in_edge_offsets[edge_idx], in_size);
+          MutableSpan<T> r_edge_out = out_attr.slice(out_offsets[edge_idx], out_size);
 
-      if (adj_faces.size() == 1) {
-        T mid_prev = in_attr[in_vert_offsets[edge[0]]];
-        const T v1 = in_attr[in_vert_offsets[edge[1]]];
+          const Span<int> adj_faces = edge_to_faces[edge_idx];
 
-        for (const int i : IndexRange(in_size)) {
-          T mid_curr = inner_edge[i];
-          T mid_next = (i == in_size - 1) ? v1 : inner_edge[i + 1];
-          r_edge_out[i * 2] = (mid_prev + mid_curr) * 0.5f;
-          r_edge_out[i * 2 + 1] = (mid_prev + mid_next) * 0.125f + mid_curr * 0.75f;
-          mid_prev = mid_curr;
+          if (adj_faces.size() == 1) {
+            T mid_prev = in_attr[in_vert_offsets[edge[0]]];
+            const T v1 = in_attr[in_vert_offsets[edge[1]]];
+
+            for (const int i : IndexRange(in_size)) {
+              T mid_curr = inner_edge[i];
+              T mid_next = (i == in_size - 1) ? v1 : inner_edge[i + 1];
+              r_edge_out[i * 2] = (mid_prev + mid_curr) * 0.5f;
+              r_edge_out[i * 2 + 1] = (mid_prev + mid_next) * 0.125f + mid_curr * 0.75f;
+              mid_prev = mid_curr;
+            }
+            r_edge_out[2 * in_size] = (mid_prev + v1) * 0.5f;
+            continue;
+          }
+
+          for (int i = 0; i < 2; i++) {
+            const int face_idx = adj_faces[i];
+            const IndexRange face_range = faces[face_idx];
+            const int corner_start = face_range.start();
+
+            const Span<int> face_edges = corner_edges.slice(face_range);
+            const int local_idx = face_edges.first_index(edge_idx);
+
+            const bool is_reversed = face_edge_reversed[corner_start + local_idx];
+            MutableSpan<T> target = (i == 0) ? top_side : bot_side;
+
+            fill_border_side(in_size,
+                             corner_edges,
+                             corner_verts,
+                             edges,
+                             corner_start,
+                             local_idx,
+                             is_reversed,
+                             in_face_offsets[face_idx],
+                             in_edge_offsets,
+                             in_attr,
+                             target);
+          }
+
+          T mid_prev = in_attr[in_vert_offsets[edge[0]]];
+          const T v1 = in_attr[in_vert_offsets[edge[1]]];
+
+          for (int k = 0; k < in_size; k++) {
+            T mid_curr = inner_edge[k];
+            T mid_next = (k == in_size - 1) ? v1 : inner_edge[k + 1];
+
+            T t0 = top_side[k], t1 = top_side[k + 1], t2 = top_side[k + 2];
+            T b0 = bot_side[k], b1 = bot_side[k + 1], b2 = bot_side[k + 2];
+
+            r_edge_out[2 * k] = ((mid_prev + mid_curr) * 0.375f) + ((t0 + t1 + b0 + b1) * 0.0625f);
+
+            r_edge_out[2 * k + 1] = ((t0 + t2 + b0 + b2) * 1.0f +
+                                     (t1 + b1 + mid_prev + mid_next) * 6.0f + mid_curr * 36.0f) *
+                                    (1.0f / 64.0f);
+
+            mid_prev = mid_curr;
+          }
+
+          r_edge_out[2 * in_size] = ((mid_prev + v1) * 0.375f) +
+                                    ((top_side[in_size] + top_side[in_size + 1] +
+                                      bot_side[in_size] + bot_side[in_size + 1]) *
+                                     0.0625f);
         }
-        r_edge_out[2 * in_size] = (mid_prev + v1) * 0.5f;
-        continue;
-      }
-
-      for (int i = 0; i < 2; i++) {
-        const int face_idx = adj_faces[i];
-        const IndexRange face_range = faces[face_idx];
-        const int corner_start = face_range.start();
-
-        const Span<int> face_edges = corner_edges.slice(face_range);
-        const int local_idx = face_edges.first_index(edge_idx);
-
-        const bool is_reversed = face_edge_reversed[corner_start + local_idx];
-        MutableSpan<T> target = (i == 0) ? top_side : bot_side;
-
-        fill_border_side(in_size,
-                         corner_edges,
-                         corner_verts,
-                         edges,
-                         corner_start,
-                         local_idx,
-                         is_reversed,
-                         in_face_offsets[face_idx],
-                         in_edge_offsets,
-                         in_attr,
-                         target);
-      }
-
-      T mid_prev = in_attr[in_vert_offsets[edge[0]]];
-      const T v1 = in_attr[in_vert_offsets[edge[1]]];
-
-      for (int k = 0; k < in_size; k++) {
-        T mid_curr = inner_edge[k];
-        T mid_next = (k == in_size - 1) ? v1 : inner_edge[k + 1];
-
-        T t0 = top_side[k], t1 = top_side[k + 1], t2 = top_side[k + 2];
-        T b0 = bot_side[k], b1 = bot_side[k + 1], b2 = bot_side[k + 2];
-
-        r_edge_out[2 * k] = ((mid_prev + mid_curr) * 0.375f) + ((t0 + t1 + b0 + b1) * 0.0625f);
-
-        r_edge_out[2 * k + 1] = ((t0 + t2 + b0 + b2) * 1.0f +
-                                 (t1 + b1 + mid_prev + mid_next) * 6.0f + mid_curr * 36.0f) *
-                                (1.0f / 64.0f);
-
-        mid_prev = mid_curr;
-      }
-
-      r_edge_out[2 * in_size] = ((mid_prev + v1) * 0.375f) +
-                                ((top_side[in_size] + top_side[in_size + 1] + bot_side[in_size] +
-                                  bot_side[in_size + 1]) *
-                                 0.0625f);
-    }
-  });
+      });
 }
 
 template<typename T, typename InPolicy, typename OutPolicy>
@@ -2513,13 +2506,12 @@ void subdivide_base(const int lvl,
                     const InPolicy in_edge_offsets,
                     const InPolicy in_face_offsets,
                     const OutPolicy out_offsets,
+                    const OutPolicy out_face_offsets,
                     const Span<T> in_attr,
                     const MutableSpan<T> out_attr)
 {
   const int in_size = Multiresolution::grid_size(lvl);
   const Span<int2> edges = base_topo.edges;
-  const OffsetIndices<int> faces = base_topo.faces;
-  const Span<int> corner_verts = base_topo.corner_verts;
   const Span<int> corner_to_face = base_topo.corner_to_face_map;
   const GroupedSpan<int> vert_to_corners = base_topo.vert_to_corner_map;
   const GroupedSpan<int> vert_to_edges = base_topo.vert_to_edge_map;
@@ -2556,22 +2548,19 @@ void subdivide_base(const int lvl,
 
         for (const int corner : vert_corners) {
           const int face_idx = corner_to_face[corner];
-          const IndexRange face_range = faces[face_idx];
-          T face_center(0.0f);
-          for (const int corner_vert : corner_verts.slice(face_range)) {
-            face_center += in_attr[in_vert_offsets[corner_vert]];
-          }
-          sum_faces += face_center / float(face_range.size());
+          sum_faces += out_attr[out_face_offsets[face_idx]];
         }
 
         const float n = float(vert_edges.size());
         out_attr[out_offsets[i]] = (sum_faces + sum_edges +
-                                    in_attr[in_vert_offsets[i]] * (n * (n - 2.0f))) /
-                                   (n * n);
+                                    in_attr[in_vert_offsets[i]] * (n * (n - 2.0f))) *
+                                   (1.0f / (n * n));
       }
     });
     return;
   }
+
+  const int corner_offsets[4] = {0, in_size - 1, in_size * in_size - 1, (in_size - 1) * in_size};
 
   threading::parallel_for(IndexRange(base_topo.verts_num), 1024, [&](const IndexRange range) {
     for (const int i : range) {
@@ -2601,20 +2590,19 @@ void subdivide_base(const int lvl,
       T sum_faces = T(0.0f);
 
       for (const int corner : v_corners) {
-        const int face_idx = corner_to_face[corner];
-        const int local_idx = corner - faces[face_idx].start();
-
-        const int row = local_idx < 2 ? 0 : in_size - 1;
-        const int col = local_idx == 0 || local_idx == 3 ? 0 : in_size - 1;
-        sum_faces += in_attr[in_face_offsets[face_idx] + row * in_size + col];
+        const int face_idx = corner >> 2;
+        const int local_idx = corner & 3;
+        BLI_assert(corner_to_face[corner] == face_idx &&
+                   corner - base_topo.faces[face_idx].start() == local_idx);
+        sum_faces += in_attr[in_face_offsets[face_idx] + corner_offsets[local_idx]];
       }
 
       const float n = float(v_corners.size());
       const float d = 4.0f * n * n;
 
       out_attr[out_offsets[i]] = (sum_faces + 6.0f * sum_edges +
-                                  (d - 7.0f * n) * in_attr[in_vert_offsets[i]]) /
-                                 d;
+                                  (d - 7.0f * n) * in_attr[in_vert_offsets[i]]) *
+                                 (1.0f / d);
     }
   });
 }
@@ -2631,24 +2619,6 @@ void subdivide(const int curr_lvl,
                const Span<T> in_attr,
                const MutableSpan<T> out_attr)
 {
-  subdivide_base(curr_lvl,
-                 base_topo,
-                 in_vert_offsets,
-                 in_edge_offsets,
-                 in_face_offsets,
-                 out_vert_offsets,
-                 in_attr,
-                 out_attr);
-
-  subdivide_borders(curr_lvl,
-                    base_topo,
-                    in_vert_offsets,
-                    in_edge_offsets,
-                    in_face_offsets,
-                    out_edge_offsets,
-                    in_attr,
-                    out_attr);
-
   subdivide_grids(curr_lvl,
                   base_topo,
                   in_vert_offsets,
@@ -2657,6 +2627,26 @@ void subdivide(const int curr_lvl,
                   out_face_offsets,
                   in_attr,
                   out_attr);
+
+  subdivide_borders(curr_lvl,
+                    base_topo,
+                    in_vert_offsets,
+                    in_edge_offsets,
+                    in_face_offsets,
+                    out_edge_offsets,
+                    out_face_offsets,
+                    in_attr,
+                    out_attr);
+
+  subdivide_base(curr_lvl,
+                 base_topo,
+                 in_vert_offsets,
+                 in_edge_offsets,
+                 in_face_offsets,
+                 out_vert_offsets,
+                 out_face_offsets,
+                 in_attr,
+                 out_attr);
 }
 
 template<typename T>
@@ -2763,10 +2753,10 @@ void subdivide_grids_linear(const int lvl,
 
   threading::parallel_for(
       IndexRange(base_topo.faces_num), grain_size, [&](const IndexRange range) {
-        Array<T> bot_border(in_size + 2);
-        Array<T> top_border(in_size + 2);
-        Array<T> left_border(in_size + 2);
-        Array<T> right_border(in_size + 2);
+        Array<T, 64> bot_border(in_size + 2);
+        Array<T, 64> top_border(in_size + 2);
+        Array<T, 64> left_border(in_size + 2);
+        Array<T, 64> right_border(in_size + 2);
 
         for (const int face_idx : range) {
           Span<T> grid = in_attr.slice(in_face_offsets[face_idx], in_size_sq);
@@ -2877,7 +2867,7 @@ void subdivide_borders_linear(const int lvl,
             curr = next;
           }
 
-          out_attr[out_offset] = (curr + B) * 0.5;
+          out_attr[out_offset] = (curr + B) * 0.5f;
         }
       });
 }
@@ -3112,6 +3102,23 @@ static void subdivide_to_internal(const bke::multiresolution::BaseTopology &real
 
   LinearOffset to_pivot_vp, to_pivot_ep, to_pivot_fp;
   make_linear_policies(delta_pivot_to, to_base_topo, to_pivot_vp, to_pivot_ep, to_pivot_fp);
+
+  if (from_base_lvl == 0 && from_lvl < pivot_lvl) {
+    BLI_assert(pivot_lvl == to_base_lvl && delta_pivot_to == 0);
+    subdivide_chain_same_base<T>(delta_pivot_to,
+                                 delta_to,
+                                 to_base_topo,
+                                 to_pivot_vp,
+                                 to_pivot_ep,
+                                 to_pivot_fp,
+                                 to_vert_offsets,
+                                 to_edge_offsets,
+                                 to_face_offsets,
+                                 pivot_attr_span,
+                                 to_attr,
+                                 linear);
+    return;
+  }
 
   Array<T> pivot_attr_rebased;
   pivot_attr_rebased.reinitialize(
@@ -5639,7 +5646,8 @@ static void subdivide_face_attr(const Mesh &base_mesh,
     }
     else {
       const int faces_per_corner = 1 << (2 * (to_lvl - 1));
-      threading::parallel_for(IndexRange(base_mesh.faces_num), 1024, [&](const IndexRange range) {
+      const int grain = math::max(1, 4096 / (4 * faces_per_corner));
+      threading::parallel_for(IndexRange(base_mesh.faces_num), grain, [&](const IndexRange range) {
         for (const int face_idx : range) {
           const IndexRange face_range = base_faces[face_idx];
           const int start = face_range.start() * faces_per_corner;

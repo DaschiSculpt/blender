@@ -62,6 +62,28 @@ template<typename T> static Span<T> get_array_span(const bke::GList &list)
   return Span<T>(static_cast<const T *>(arr.data), list.size());
 }
 
+template<typename T>
+static MutableSpan<T> add_uninitialized_attr(bke::AttributeStorage &storage,
+                                             const StringRef name,
+                                             const bke::AttrDomain domain,
+                                             const bke::AttrType attr_type,
+                                             const int domain_size)
+{
+  if (domain_size <= 0) {
+    return {};
+  }
+  storage.remove(name);
+  const CPPType &cpp_type = bke::attribute_type_to_cpp_type(attr_type);
+  BLI_assert(sizeof(T) == cpp_type.size && alignof(T) == cpp_type.alignment);
+  bke::Attribute &attr = storage.add(
+      std::string(name),
+      domain,
+      bke::GList(
+          cpp_type, bke::GList::ArrayData::ForUninitialized(cpp_type, domain_size), domain_size));
+  const GMutableSpan span = std::get<GMutableSpan>(attr.data().values_for_write());
+  return MutableSpan<T>(static_cast<T *>(span.data()), span.size());
+}
+
 static bke::multiresolution::Offsets steal_or_build_offsets(SculptSession *ss,
                                                             const Mesh &base_mesh,
                                                             const Multiresolution &multires,
@@ -546,6 +568,7 @@ void downsample_to_level(Mesh &base_mesh,
                          const int target_lvl)
 {
   BLI_assert(target_lvl > 0);
+  BLI_assert(multires.curr_level == target_lvl && target_lvl < multires.top_level);
   BLI_assert(!multires.top_base_positions().is_empty());
 
   const bke::multiresolution::BaseTopology target_base = multires.get_base_topology(base_mesh,
@@ -553,13 +576,20 @@ void downsample_to_level(Mesh &base_mesh,
   bke::multiresolution::Offsets target_offsets = Multiresolution::build_table_offsets(
       multires, target_base, target_lvl);
 
+  bke::AttributeStorage &curr_storage = multires.curr_attribute_storage.wrap();
+  const int curr_verts_num = multires.verts_num();
+
   multires.downsample_to<float3>(base_mesh,
                                  multires.top_level,
                                  top_offsets,
                                  multires.top_base_positions(),
                                  target_lvl,
                                  target_offsets,
-                                 multires.base_positions_for_write());
+                                 add_uninitialized_attr<float3>(curr_storage,
+                                                                "position",
+                                                                bke::AttrDomain::Point,
+                                                                bke::AttrType::Float3,
+                                                                curr_verts_num));
 
   if (!multires.top_masks().is_empty()) {
     multires.downsample_to<float>(base_mesh,
@@ -568,7 +598,11 @@ void downsample_to_level(Mesh &base_mesh,
                                   multires.top_masks(),
                                   target_lvl,
                                   target_offsets,
-                                  multires.masks_for_write());
+                                  add_uninitialized_attr<float>(curr_storage,
+                                                                ".sculpt_mask",
+                                                                bke::AttrDomain::Point,
+                                                                bke::AttrType::Float,
+                                                                curr_verts_num));
   }
 
   if (!multires.top_colors().is_empty()) {
@@ -578,15 +612,20 @@ void downsample_to_level(Mesh &base_mesh,
                                    multires.top_colors(),
                                    target_lvl,
                                    target_offsets,
-                                   multires.colors_for_write());
+                                   add_uninitialized_attr<float4>(curr_storage,
+                                                                  "Color",
+                                                                  bke::AttrDomain::Point,
+                                                                  bke::AttrType::ColorFloat,
+                                                                  curr_verts_num));
   }
 
   for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
     const Span<float3> top_displacements = bke::sculpt_layer::layer_top_displacements(base_mesh,
                                                                                       layer.name);
     if (!top_displacements.is_empty()) {
-      MutableSpan<float3> displacements = bke::sculpt_layer::layer_displacements_for_write(
-          base_mesh, layer.name);
+      const std::string attr_name = bke::sculpt_layer::attr_name_from_layer_name(layer.name);
+      MutableSpan<float3> displacements = add_uninitialized_attr<float3>(
+          curr_storage, attr_name, bke::AttrDomain::Point, bke::AttrType::Float3, curr_verts_num);
       multires.downsample_to<float3>(base_mesh,
                                      multires.top_level,
                                      top_offsets,
@@ -712,14 +751,20 @@ static void switch_face_attribute(Mesh &base_mesh,
   }
 
   if (target_lvl == multires.top_level) {
-    multires.top_attribute_storage.wrap().remove(attr_name);
-    MutableSpan<T> dst = multires.top_face_attribute_for_write<T>(attr_name);
+    MutableSpan<T> dst = add_uninitialized_attr<T>(multires.top_attribute_storage.wrap(),
+                                                   attr_name,
+                                                   bke::AttrDomain::Face,
+                                                   attr_type,
+                                                   multires.top_faces_num());
     subdivide_face_attr<T>(multires, base_mesh, src_lvl, src, target_lvl, dst);
     return;
   }
 
-  multires.curr_attribute_storage.wrap().remove(attr_name);
-  MutableSpan<T> dst = multires.face_attribute_for_write<T>(attr_name);
+  MutableSpan<T> dst = add_uninitialized_attr<T>(multires.curr_attribute_storage.wrap(),
+                                                 attr_name,
+                                                 bke::AttrDomain::Face,
+                                                 attr_type,
+                                                 multires.faces_num());
   if (target_lvl < src_lvl) {
     downsample_with_undo(dst);
   }
@@ -947,12 +992,19 @@ void subdivide(Object &object)
     BKE_sculptsession_free_pbvh(object);
     multires.clear_sculpt_data();
     multires.top_level = 1;
-    multires.subdivide_base_to(base_mesh,
-                               target_lvl,
-                               target_offsets,
-                               base_mesh.vert_positions(),
-                               multires.top_base_positions_for_write(),
-                               linear);
+
+    bke::AttributeStorage &top_storage = multires.top_attribute_storage.wrap();
+    const int top_verts_num = multires.top_verts_num();
+    const int top_faces_num = multires.top_faces_num();
+
+    multires.subdivide_base_to(
+        base_mesh,
+        target_lvl,
+        target_offsets,
+        base_mesh.vert_positions(),
+        add_uninitialized_attr<float3>(
+            top_storage, "position", bke::AttrDomain::Point, bke::AttrType::Float3, top_verts_num),
+        linear);
 
     const VArraySpan base_mask = *attributes.lookup<float>(".sculpt_mask", bke::AttrDomain::Point);
     if (!base_mask.is_empty()) {
@@ -960,7 +1012,11 @@ void subdivide(Object &object)
                                  target_lvl,
                                  target_offsets,
                                  base_mask,
-                                 multires.top_masks_for_write(),
+                                 add_uninitialized_attr<float>(top_storage,
+                                                               ".sculpt_mask",
+                                                               bke::AttrDomain::Point,
+                                                               bke::AttrType::Float,
+                                                               top_verts_num),
                                  linear);
     }
 
@@ -971,7 +1027,11 @@ void subdivide(Object &object)
                                  target_lvl,
                                  target_offsets,
                                  base_color.cast<float4>(),
-                                 multires.top_colors_for_write(),
+                                 add_uninitialized_attr<float4>(top_storage,
+                                                                "Color",
+                                                                bke::AttrDomain::Point,
+                                                                bke::AttrType::ColorFloat,
+                                                                top_verts_num),
                                  linear);
     }
 
@@ -979,8 +1039,9 @@ void subdivide(Object &object)
       const Span<float3> displacements = bke::sculpt_layer::layer_displacements(base_mesh,
                                                                                 layer.name);
       if (!displacements.is_empty()) {
-        MutableSpan<float3> top_displacements =
-            bke::sculpt_layer::layer_top_displacements_for_write(base_mesh, layer.name);
+        const std::string attr_name = bke::sculpt_layer::attr_name_from_layer_name(layer.name);
+        MutableSpan<float3> top_displacements = add_uninitialized_attr<float3>(
+            top_storage, attr_name, bke::AttrDomain::Point, bke::AttrType::Float3, top_verts_num);
         multires.subdivide_base_to(
             base_mesh, target_lvl, target_offsets, displacements, top_displacements, linear);
       }
@@ -989,14 +1050,29 @@ void subdivide(Object &object)
     const VArraySpan<int> face_set = *attributes.lookup<int>(".sculpt_face_set",
                                                              bke::AttrDomain::Face);
     if (!face_set.is_empty()) {
-      multires.subdivide_face_sets(base_mesh, 0, face_set, 1, multires.top_face_sets_for_write());
+      multires.subdivide_face_sets(base_mesh,
+                                   0,
+                                   face_set,
+                                   1,
+                                   add_uninitialized_attr<int>(top_storage,
+                                                               ".sculpt_face_set",
+                                                               bke::AttrDomain::Face,
+                                                               bke::AttrType::Int32,
+                                                               top_faces_num));
     }
 
     const VArraySpan<bool> base_hidden = *attributes.lookup<bool>(".hide_poly",
                                                                   bke::AttrDomain::Face);
     if (!base_hidden.is_empty()) {
-      multires.subdivide_hidden_faces(
-          base_mesh, 0, base_hidden, 1, multires.top_face_attribute_for_write<bool>(".hide_poly"));
+      multires.subdivide_hidden_faces(base_mesh,
+                                      0,
+                                      base_hidden,
+                                      1,
+                                      add_uninitialized_attr<bool>(top_storage,
+                                                                   ".hide_poly",
+                                                                   bke::AttrDomain::Face,
+                                                                   bke::AttrType::Bool,
+                                                                   top_faces_num));
     }
 
     multires.sculpt_level = 1;
@@ -1026,10 +1102,11 @@ void subdivide(Object &object)
     multires.sculpt_level = target_lvl;
     multires.curr_level = in_sculpt ? target_lvl : 0;
 
-    auto subdivide_top_vert_attr = [&]<typename T, typename GetDstFn>(
-                                       const StringRef name,
-                                       const bke::AttrType attr_type,
-                                       GetDstFn &&get_dst) {
+    const int top_verts_num = multires.top_verts_num();
+    const int top_faces_num = multires.top_faces_num();
+
+    auto subdivide_top_vert_attr = [&]<typename T>(const StringRef name,
+                                                   const bke::AttrType attr_type) {
       std::optional<bke::GList> data = grab_array_data(top_storage, name);
       if (!data) {
         return;
@@ -1038,12 +1115,15 @@ void subdivide(Object &object)
       top_storage.remove(name);
       storage_undo::push_attribute_deleted(storage_undo::StorageTarget::Top, name, attr_type, src);
       if (!src.is_empty()) {
+        const MutableSpan<T> dst = add_uninitialized_attr<T>(
+            top_storage, name, bke::AttrDomain::Point, attr_type, top_verts_num);
         multires.subdivide_to(
-            base_mesh, from_lvl, curr_offsets, src, target_lvl, target_offsets, get_dst(), linear);
+            base_mesh, from_lvl, curr_offsets, src, target_lvl, target_offsets, dst, linear);
       }
     };
 
-    auto subdivide_top_face_attr = [&]<typename T>(const StringRef name) {
+    auto subdivide_top_face_attr = [&]<typename T>(const StringRef name,
+                                                   const bke::AttrType attr_type) {
       std::optional<bke::GList> data = grab_array_data(top_storage, name);
       if (!data) {
         return;
@@ -1051,32 +1131,23 @@ void subdivide(Object &object)
       const Span<T> src = get_array_span<T>(*data);
       top_storage.remove(name);
       if (!src.is_empty()) {
-        subdivide_face_attr<T>(multires,
-                               base_mesh,
-                               from_lvl,
-                               src,
-                               target_lvl,
-                               multires.top_face_attribute_for_write<T>(name));
+        const MutableSpan<T> dst = add_uninitialized_attr<T>(
+            top_storage, name, bke::AttrDomain::Face, attr_type, top_faces_num);
+        subdivide_face_attr<T>(multires, base_mesh, from_lvl, src, target_lvl, dst);
       }
     };
 
-    subdivide_top_vert_attr.template operator()<float3>("position", bke::AttrType::Float3, [&]() {
-      return multires.top_base_positions_for_write();
-    });
-    subdivide_top_vert_attr.template operator()<float>(
-        ".sculpt_mask", bke::AttrType::Float, [&]() { return multires.top_masks_for_write(); });
-    subdivide_top_vert_attr.template operator()<float4>(
-        "Color", bke::AttrType::ColorFloat, [&]() { return multires.top_colors_for_write(); });
+    subdivide_top_vert_attr.template operator()<float3>("position", bke::AttrType::Float3);
+    subdivide_top_vert_attr.template operator()<float>(".sculpt_mask", bke::AttrType::Float);
+    subdivide_top_vert_attr.template operator()<float4>("Color", bke::AttrType::ColorFloat);
 
     for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
       const std::string attr_name = bke::sculpt_layer::attr_name_from_layer_name(layer.name);
-      subdivide_top_vert_attr.template operator()<float3>(attr_name, bke::AttrType::Float3, [&]() {
-        return bke::sculpt_layer::layer_top_displacements_for_write(base_mesh, layer.name);
-      });
+      subdivide_top_vert_attr.template operator()<float3>(attr_name, bke::AttrType::Float3);
     }
 
-    subdivide_top_face_attr.template operator()<int>(".sculpt_face_set");
-    subdivide_top_face_attr.template operator()<bool>(".hide_poly");
+    subdivide_top_face_attr.template operator()<int>(".sculpt_face_set", bke::AttrType::Int32);
+    subdivide_top_face_attr.template operator()<bool>(".hide_poly", bke::AttrType::Bool);
   }
 
   if (multires.runtime != nullptr) {
