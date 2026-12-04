@@ -101,10 +101,14 @@ BLI_NOINLINE static void build_multires_leaf_nodes(const int lvl,
                                                    const MutableSpan<int> face_offsets,
                                                    MutableSpan<MultiresNode> nodes)
 {
+  if (nodes.is_empty()) {
+    return;
+  }
+
   Array<std::atomic<int>> vert_owner(verts_num);
   threading::memory_bandwidth_bound_task(vert_owner.as_span().size_in_bytes(), [&]() {
     threading::parallel_for(IndexRange(verts_num), 8192, [&](const IndexRange range) {
-      for (int i : range) {
+      for (const int i : range) {
         vert_owner[i].store(INT_MAX, std::memory_order_relaxed);
       }
     });
@@ -113,119 +117,127 @@ BLI_NOINLINE static void build_multires_leaf_nodes(const int lvl,
   Array<std::atomic<int>> edge_owner(edges_num);
   threading::memory_bandwidth_bound_task(edge_owner.as_span().size_in_bytes(), [&]() {
     threading::parallel_for(IndexRange(edges_num), 8192, [&](const IndexRange range) {
-      for (int i : range) {
+      for (const int i : range) {
         edge_owner[i].store(INT_MAX, std::memory_order_relaxed);
       }
     });
   });
 
-  Array<Set<int>> unique_verts(nodes.size());
-  Array<Set<int>> unique_edges(nodes.size());
-
   threading::parallel_for(nodes.index_range(), 8, [&](const IndexRange range) {
     for (const int i : range) {
-      const MultiresNode &node = nodes[i];
-
-      for (const int face_idx : node.face_indices_) {
+      const Span<int> node_faces = nodes[i].face_indices_;
+      if (node_faces.is_empty()) {
+        continue;
+      }
+      for (const int face_idx : node_faces) {
         const IndexRange face = faces[face_idx];
-        unique_verts[i].add_multiple(corner_verts.slice(face));
-        unique_edges[i].add_multiple(corner_edges.slice(face));
-      }
-
-      for (const int vert : unique_verts[i]) {
-        atomic_min(vert_owner[vert], i);
-      }
-      for (const int edge : unique_edges[i]) {
-        atomic_min(edge_owner[edge], i);
+        for (const int vert : corner_verts.slice(face)) {
+          atomic_min(vert_owner[vert], i);
+        }
+        for (const int edge : corner_edges.slice(face)) {
+          atomic_min(edge_owner[edge], i);
+        }
       }
     }
   });
 
-  struct NodeInfo {
-    Array<int> verts;
-    Array<int> edges;
-    int owned_verts;
-    int verts_offset;
-    int owned_edges;
-    int edges_offset;
-  };
-  Array<NodeInfo> info(nodes.size());
-
-  threading::parallel_for(nodes.index_range(), 8, [&](const IndexRange range) {
-    for (const int i : range) {
-      new (&info[i].verts) Array<int>(unique_verts[i].size());
-      std::copy(unique_verts[i].begin(), unique_verts[i].end(), info[i].verts.begin());
-
-      auto split_it = std::partition(info[i].verts.begin(), info[i].verts.end(), [&](int v) {
-        return vert_owner[v].load(std::memory_order_relaxed) == i;
-      });
-      info[i].owned_verts = std::distance(info[i].verts.begin(), split_it);
-      std::sort(info[i].verts.begin(), split_it);
-      std::sort(split_it, info[i].verts.end());
-      nodes[i].shared_verts_.add_multiple(info[i].verts.as_span().drop_front(info[i].owned_verts));
-
-      new (&info[i].edges) Array<int>(unique_edges[i].size());
-      std::copy(unique_edges[i].begin(), unique_edges[i].end(), info[i].edges.begin());
-
-      split_it = std::partition(info[i].edges.begin(), info[i].edges.end(), [&](int e) {
-        return edge_owner[e].load(std::memory_order_relaxed) == i;
-      });
-      info[i].owned_edges = std::distance(info[i].edges.begin(), split_it);
-      std::sort(info[i].edges.begin(), split_it);
-      std::sort(split_it, info[i].edges.end());
-      nodes[i].shared_edges_.add_multiple(info[i].edges.as_span().drop_front(info[i].owned_edges));
+  Array<int> vert_counts(nodes.size(), 0);
+  for (const int v : IndexRange(verts_num)) {
+    const int owner = vert_owner[v].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      vert_counts[owner]++;
     }
-  });
+  }
+
+  Array<int> edge_counts(nodes.size(), 0);
+  for (const int e : IndexRange(edges_num)) {
+    const int owner = edge_owner[e].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      edge_counts[owner]++;
+    }
+  }
 
   const int verts_per_edge = (1 << lvl) - 1;
   const int verts_per_face = verts_per_edge * verts_per_edge;
+  Array<int> node_vert_cursor(nodes.size());
+  Array<int> node_edge_cursor(nodes.size());
+  Array<int> node_vert_offset_cursor(nodes.size());
+  Array<int> node_edge_offset_cursor(nodes.size());
+  Array<int> node_face_offset(nodes.size());
+
   int global_offset = 0;
   int verts_offset = 0;
   int edges_offset = 0;
 
-  for (int i = 0; i < nodes.size(); i++) {
+  for (const int i : nodes.index_range()) {
+    const int owned_verts = vert_counts[i];
+    const int owned_edges = edge_counts[i];
+    const int face_count = nodes[i].face_indices_.size();
+
     nodes[i].offset_ = global_offset;
-    global_offset += info[i].owned_verts + info[i].owned_edges * verts_per_edge +
-                     nodes[i].face_indices_.size() * verts_per_face;
+    node_vert_offset_cursor[i] = global_offset;
+    global_offset += owned_verts;
+    node_edge_offset_cursor[i] = global_offset;
+    global_offset += owned_edges * verts_per_edge;
+    node_face_offset[i] = global_offset;
+    global_offset += face_count * verts_per_face;
 
-    info[i].verts_offset = verts_offset;
-    verts_offset += info[i].owned_verts;
+    node_vert_cursor[i] = verts_offset;
+    if (owned_verts > 0) {
+      nodes[i].vert_indices_ = vert_indices.slice(verts_offset, owned_verts);
+      verts_offset += owned_verts;
+    }
 
-    info[i].edges_offset = edges_offset;
-    edges_offset += info[i].owned_edges;
+    node_edge_cursor[i] = edges_offset;
+    if (owned_edges > 0) {
+      nodes[i].edge_indices_ = edge_indices.slice(edges_offset, owned_edges);
+      edges_offset += owned_edges;
+    }
+  }
+
+  for (const int v : IndexRange(verts_num)) {
+    const int owner = vert_owner[v].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      vert_indices[node_vert_cursor[owner]++] = v;
+      vert_offsets[v] = node_vert_offset_cursor[owner]++;
+    }
+  }
+
+  for (const int e : IndexRange(edges_num)) {
+    const int owner = edge_owner[e].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      edge_indices[node_edge_cursor[owner]++] = e;
+      edge_offsets[e] = node_edge_offset_cursor[owner];
+      node_edge_offset_cursor[owner] += verts_per_edge;
+    }
   }
 
   threading::parallel_for(nodes.index_range(), 8, [&](const IndexRange range) {
     for (const int i : range) {
-      if (info[i].owned_verts > 0) {
-        const MutableSpan<int> local_vert_indices = vert_indices.slice(info[i].verts_offset,
-                                                                       info[i].owned_verts);
-        local_vert_indices.copy_from(info[i].verts.as_span().take_front(info[i].owned_verts));
-        nodes[i].vert_indices_ = local_vert_indices;
+      MultiresNode &node = nodes[i];
+      if (node.face_indices_.is_empty()) {
+        node.corners_num = 0;
+        continue;
       }
-      if (info[i].owned_edges > 0) {
-        const MutableSpan<int> local_edge_indices = edge_indices.slice(info[i].edges_offset,
-                                                                       info[i].owned_edges);
-        local_edge_indices.copy_from(info[i].edges.as_span().take_front(info[i].owned_edges));
-        nodes[i].edge_indices_ = local_edge_indices;
-      }
-      int offset = nodes[i].offset_;
-
-      for (const int j : IndexRange(info[i].owned_verts)) {
-        vert_offsets[info[i].verts[j]] = offset;
-        offset++;
-      }
-      for (const int j : IndexRange(info[i].owned_edges)) {
-        edge_offsets[info[i].edges[j]] = offset;
-        offset += verts_per_edge;
-      }
-
-      nodes[i].corners_num = 0;
-      for (const int face_idx : nodes[i].face_indices_) {
-        nodes[i].corners_num += faces[face_idx].size();
+      int offset = node_face_offset[i];
+      int corners_num = 0;
+      for (const int face_idx : node.face_indices_) {
+        const IndexRange face = faces[face_idx];
+        corners_num += face.size();
         face_offsets[face_idx] = offset;
         offset += verts_per_face;
+        for (const int vert : corner_verts.slice(face)) {
+          if (vert_owner[vert].load(std::memory_order_relaxed) != i) {
+            node.shared_verts_.add(vert);
+          }
+        }
+        for (const int edge : corner_edges.slice(face)) {
+          if (edge_owner[edge].load(std::memory_order_relaxed) != i) {
+            node.shared_edges_.add(edge);
+          }
+        }
       }
+      node.corners_num = corners_num;
     }
   });
 

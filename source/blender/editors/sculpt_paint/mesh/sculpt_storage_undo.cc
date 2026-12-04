@@ -517,18 +517,20 @@ template void push_attribute_deleted<float4>(const StorageTarget target,
                                              const Span<float4> attr,
                                              const StorageTarget origin);
 
-template<typename T, typename IsBlockDirtyFn>
+template<typename T, typename IsBlockDirtyFn, typename ApplyBlockFn = std::nullptr_t>
 static bool push_modified_common(Vector<AttributeDiff> *target_diffs,
                                  const StringRef attr_name,
                                  const bke::AttrType type,
                                  const Span<T> attr,
-                                 IsBlockDirtyFn &&is_block_dirty)
+                                 IsBlockDirtyFn &&is_block_dirty,
+                                 ApplyBlockFn &&apply_block = nullptr)
 {
   const int N = int(attr.size());
   const int num_blocks = N / BLOCK_SIZE + (N % BLOCK_SIZE > 0);
   Array<bool> dirty(num_blocks);
 
   constexpr int GRAIN_SIZE = 64;
+  constexpr bool has_apply = !std::is_same_v<std::decay_t<ApplyBlockFn>, std::nullptr_t>;
 
   threading::parallel_for(IndexRange(num_blocks), GRAIN_SIZE, [&](const IndexRange range) {
     for (const int block : range) {
@@ -550,6 +552,17 @@ static bool push_modified_common(Vector<AttributeDiff> *target_diffs,
   }
 
   if (target_diffs == nullptr) {
+    if constexpr (has_apply) {
+      threading::parallel_for(IndexRange(num_blocks), GRAIN_SIZE, [&](const IndexRange range) {
+        for (const int block : range) {
+          if (dirty[block]) {
+            const int start = block * BLOCK_SIZE;
+            const int end = math::min(start + BLOCK_SIZE, N);
+            apply_block(start, end);
+          }
+        }
+      });
+    }
     return true;
   }
 
@@ -568,8 +581,12 @@ static bool push_modified_common(Vector<AttributeDiff> *target_diffs,
         const int offset = offsets[block];
         diff.blocks[offset] = block;
         const int start = block * BLOCK_SIZE;
-        const int block_size = math::min(BLOCK_SIZE, N - start);
+        const int end = math::min(start + BLOCK_SIZE, N);
+        const int block_size = end - start;
         values.slice(offset * BLOCK_SIZE, block_size).copy_from(attr.slice(start, block_size));
+        if constexpr (has_apply) {
+          apply_block(start, end);
+        }
       }
     }
   });
@@ -633,6 +650,20 @@ bool push_attribute_modified_delta(const StorageTarget target,
       });
 }
 
+template<typename T>
+bool push_attribute_modified_and_apply(const StorageTarget target,
+                                       const StringRef attr_name,
+                                       const bke::AttrType type,
+                                       const MutableSpan<T> attr,
+                                       const FunctionRef<bool(int start, int end)> is_block_dirty,
+                                       const FunctionRef<void(int start, int end)> apply_block)
+{
+  StorageUndoStep *us = get_init_step();
+  Vector<AttributeDiff> *target_diffs = us ? &get_target_diffs(*us, target) : nullptr;
+  return push_modified_common(
+      target_diffs, attr_name, type, attr.as_span(), is_block_dirty, apply_block);
+}
+
 template bool push_attribute_modified<float>(const StorageTarget target,
                                              const StringRef attr_name,
                                              const bke::AttrType type,
@@ -668,6 +699,28 @@ template bool push_attribute_modified_delta<float4>(const StorageTarget target,
                                                     const Span<float4> attr,
                                                     const Span<float4> delta);
 
+template bool push_attribute_modified_and_apply<float>(
+    const StorageTarget target,
+    const StringRef attr_name,
+    const bke::AttrType type,
+    const MutableSpan<float> attr,
+    FunctionRef<bool(int start, int end)> is_block_dirty,
+    FunctionRef<void(int start, int end)> apply_block);
+template bool push_attribute_modified_and_apply<float3>(
+    const StorageTarget target,
+    const StringRef attr_name,
+    const bke::AttrType type,
+    const MutableSpan<float3> attr,
+    FunctionRef<bool(int start, int end)> is_block_dirty,
+    FunctionRef<void(int start, int end)> apply_block);
+template bool push_attribute_modified_and_apply<float4>(
+    const StorageTarget target,
+    const StringRef attr_name,
+    const bke::AttrType type,
+    const MutableSpan<float4> attr,
+    FunctionRef<bool(int start, int end)> is_block_dirty,
+    FunctionRef<void(int start, int end)> apply_block);
+
 template<typename T>
 void push_face_modified(const StringRef attr_name,
                         const bke::AttrType type,
@@ -689,6 +742,19 @@ void push_face_modified(const StringRef attr_name,
   });
 }
 
+template<typename T>
+void push_face_modified(const StringRef attr_name,
+                        const bke::AttrType type,
+                        const Span<T> src,
+                        const FunctionRef<bool(int start, int end)> is_block_dirty)
+{
+  StorageUndoStep *us = get_init_step();
+  if (!us) {
+    return;
+  }
+  push_modified_common(&us->face_diffs, attr_name, type, src, is_block_dirty);
+}
+
 template void push_face_modified<int>(const StringRef attr_name,
                                       const bke::AttrType type,
                                       const Span<int> src,
@@ -697,6 +763,14 @@ template void push_face_modified<bool>(const StringRef attr_name,
                                        const bke::AttrType type,
                                        const Span<bool> src,
                                        const Span<bool> roundtrip);
+template void push_face_modified<int>(const StringRef attr_name,
+                                      const bke::AttrType type,
+                                      const Span<int> src,
+                                      FunctionRef<bool(int start, int end)> is_block_dirty);
+template void push_face_modified<bool>(const StringRef attr_name,
+                                       const bke::AttrType type,
+                                       const Span<bool> src,
+                                       FunctionRef<bool(int start, int end)> is_block_dirty);
 
 template<typename T>
 void push_face_deleted(const StringRef attr_name,

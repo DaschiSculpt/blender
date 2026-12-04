@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "BLI_color_types.hh"
+#include "BLI_math_base.hh"
+#include "BLI_math_vector.hh"
 
 #include "DNA_object_types.h"
 
@@ -131,24 +133,18 @@ static bke::multiresolution::Offsets store_bvh_partition_for_level(
   return offsets;
 }
 
-template<typename T>
-static void apply_delta(const MutableSpan<T> attr, const Span<T> delta, const bool clamp)
+template<typename T> static bool is_nonzero_diff(const T &val)
 {
-  threading::parallel_for(IndexRange(attr.size()), 8192, [&](const IndexRange range) {
-    if (clamp) {
-      for (const int i : range) {
-        attr[i] = math::clamp(attr[i] + delta[i], 0.0f, 1.0f);
-      }
-    }
-    else {
-      for (const int i : range) {
-        attr[i] += delta[i];
-      }
-    }
-  });
+  constexpr float EPS = 1e-10f;
+  if constexpr (std::is_floating_point_v<T>) {
+    return math::abs(val) > EPS;
+  }
+  else {
+    return !math::is_zero(val, EPS);
+  }
 }
 
-template<typename T>
+template<typename T, typename GetTopAttrForWriteFn>
 static void propagate_to_top(const Mesh &base_mesh,
                              Multiresolution &multires,
                              const int curr_lvl,
@@ -158,7 +154,8 @@ static void propagate_to_top(const Mesh &base_mesh,
                              const StringRef name,
                              const bke::AttrType type,
                              const Span<T> curr_attr,
-                             const MutableSpan<T> top_attr,
+                             const Span<T> top_attr,
+                             GetTopAttrForWriteFn &&get_top_attr_for_write,
                              const bool clamp)
 {
   const bool use_tangent_space = std::is_same_v<T, float3> && name == "position" &&
@@ -179,7 +176,10 @@ static void propagate_to_top(const Mesh &base_mesh,
     downsample_dst = curr_delta.as_mutable_span();
   }
 
-  if (curr_lvl == 0) {
+  if (top_attr.is_empty()) {
+    downsample_dst.fill(T(0.0f));
+  }
+  else if (curr_lvl == 0) {
     Multiresolution::downsample_to_base<T>(top_offsets.verts, top_attr, downsample_dst);
   }
   else {
@@ -206,6 +206,8 @@ static void propagate_to_top(const Mesh &base_mesh,
     return;
   }
 
+  const int top_verts_num = multires.top_verts_num();
+
   auto subdivide_attr = [&]<typename AttrT>(const Span<AttrT> src, const MutableSpan<AttrT> dst) {
     if (curr_lvl == 0) {
       multires.subdivide_base_to<AttrT>(base_mesh, top_lvl, top_offsets, src, dst, false);
@@ -218,11 +220,11 @@ static void propagate_to_top(const Mesh &base_mesh,
 
   if constexpr (std::is_same_v<T, float3>) {
     if (use_tangent_space) {
-      Array<float3> old_smooth(top_attr.size());
+      Array<float3> old_smooth(top_verts_num);
       subdivide_attr(curr_old.as_span(), old_smooth.as_mutable_span());
       curr_old = {};
 
-      Array<float3> new_smooth(top_attr.size());
+      Array<float3> new_smooth(top_verts_num);
       subdivide_attr(curr_attr, new_smooth.as_mutable_span());
 
       const int top_base_lvl = multires.base_level(top_lvl);
@@ -232,13 +234,21 @@ static void propagate_to_top(const Mesh &base_mesh,
 
       const bool undo_active = storage_undo::is_active();
       std::optional<bke::GList> new_top_data;
-      MutableSpan<float3> dst_top = top_attr;
+      Span<float3> src_top = top_attr;
+      MutableSpan<float3> dst_top;
       if (undo_active) {
+        if (src_top.is_empty()) {
+          src_top = get_top_attr_for_write();
+        }
         const CPPType &float3_type = CPPType::get<float3>();
         new_top_data.emplace(float3_type,
-                             bke::GList::ArrayData::ForUninitialized(float3_type, top_attr.size()),
-                             top_attr.size());
+                             bke::GList::ArrayData::ForUninitialized(float3_type, top_verts_num),
+                             top_verts_num);
         dst_top = std::get<GMutableSpan>(new_top_data->values_for_write()).typed<float3>();
+      }
+      else {
+        dst_top = get_top_attr_for_write();
+        src_top = dst_top.as_span();
       }
 
       bke::multiresolution::propagate_tangent_space(top_base,
@@ -247,12 +257,12 @@ static void propagate_to_top(const Mesh &base_mesh,
                                                     cyclic_vert_to_corners,
                                                     old_smooth.as_span(),
                                                     new_smooth.as_span(),
-                                                    top_attr.as_span(),
+                                                    src_top,
                                                     dst_top);
 
       if (undo_active) {
         storage_undo::push_attribute_modified(
-            storage_undo::StorageTarget::Top, name, type, top_attr.as_span(), dst_top.as_span());
+            storage_undo::StorageTarget::Top, name, type, src_top, dst_top.as_span());
 
         bke::Attribute *attr = multires.top_attribute_storage.wrap().lookup(name);
         BLI_assert(attr != nullptr);
@@ -269,32 +279,31 @@ static void propagate_to_top(const Mesh &base_mesh,
           curr_old.as_span(), curr_attr, curr_packed.as_mutable_span());
       curr_old = {};
 
-      Array<float2> top_packed(top_attr.size());
+      Array<float2> top_packed(top_verts_num);
       subdivide_attr(curr_packed.as_span(), top_packed.as_mutable_span());
       curr_packed = {};
 
-      const bool undo_active = storage_undo::is_active();
-      std::optional<bke::GList> new_top_data;
-      MutableSpan<float> dst_top = top_attr;
-      if (undo_active) {
-        const CPPType &float_type = CPPType::get<float>();
-        new_top_data.emplace(float_type,
-                             bke::GList::ArrayData::ForUninitialized(float_type, top_attr.size()),
-                             top_attr.size());
-        dst_top = std::get<GMutableSpan>(new_top_data->values_for_write()).typed<float>();
-      }
-
-      bke::multiresolution::apply_mask_propagation(
-          top_attr.as_span(), top_packed.as_span(), dst_top);
-
-      if (undo_active) {
-        storage_undo::push_attribute_modified(
-            storage_undo::StorageTarget::Top, name, type, top_attr.as_span(), dst_top.as_span());
-
-        bke::Attribute *attr = multires.top_attribute_storage.wrap().lookup(name);
-        BLI_assert(attr != nullptr);
-        attr->assign_data(std::move(*new_top_data));
-      }
+      const MutableSpan<float> dst_top = get_top_attr_for_write();
+      const Span<float2> packed_span = top_packed.as_span();
+      storage_undo::push_attribute_modified_and_apply<float>(
+          storage_undo::StorageTarget::Top,
+          name,
+          type,
+          dst_top,
+          [&](const int start, const int end) {
+            for (int i = start; i < end; i++) {
+              if (is_nonzero_diff(packed_span[i])) {
+                return true;
+              }
+            }
+            return false;
+          },
+          [&](const int start, const int end) {
+            const IndexRange range(start, end - start);
+            const MutableSpan<float> dst_slice = dst_top.slice(range);
+            bke::multiresolution::apply_mask_propagation_range(
+                dst_slice.as_span(), packed_span.slice(range), dst_slice);
+          });
       return;
     }
   }
@@ -305,7 +314,7 @@ static void propagate_to_top(const Mesh &base_mesh,
       const bool alpha_changed = bke::multiresolution::calc_color_propagation_rgb(
           curr_old.as_span(), curr_attr, curr_rgb_packed.as_mutable_span());
 
-      Array<float4> top_rgb_packed(top_attr.size());
+      Array<float4> top_rgb_packed(top_verts_num);
       subdivide_attr(curr_rgb_packed.as_span(), top_rgb_packed.as_mutable_span());
       curr_rgb_packed = {};
 
@@ -314,46 +323,78 @@ static void propagate_to_top(const Mesh &base_mesh,
         Array<float2> curr_alpha_packed(curr_attr.size());
         bke::multiresolution::calc_color_propagation_alpha(
             curr_old.as_span(), curr_attr, curr_alpha_packed.as_mutable_span());
-        top_alpha_packed.reinitialize(top_attr.size());
+        top_alpha_packed.reinitialize(top_verts_num);
         subdivide_attr(curr_alpha_packed.as_span(), top_alpha_packed.as_mutable_span());
       }
       curr_old = {};
 
-      const bool undo_active = storage_undo::is_active();
-      std::optional<bke::GList> new_top_data;
-      MutableSpan<float4> dst_top = top_attr;
-      if (undo_active) {
-        const CPPType &color_type = CPPType::get<ColorGeometry4f>();
-        new_top_data.emplace(color_type,
-                             bke::GList::ArrayData::ForUninitialized(color_type, top_attr.size()),
-                             top_attr.size());
-        dst_top = std::get<GMutableSpan>(new_top_data->values_for_write())
-                      .typed<ColorGeometry4f>()
-                      .cast<float4>();
-      }
-
-      bke::multiresolution::apply_color_propagation(
-          top_attr.as_span(), top_rgb_packed.as_span(), top_alpha_packed.as_span(), dst_top);
-
-      if (undo_active) {
-        storage_undo::push_attribute_modified(
-            storage_undo::StorageTarget::Top, name, type, top_attr.as_span(), dst_top.as_span());
-
-        bke::Attribute *attr = multires.top_attribute_storage.wrap().lookup(name);
-        BLI_assert(attr != nullptr);
-        attr->assign_data(std::move(*new_top_data));
-      }
+      const MutableSpan<float4> dst_top = get_top_attr_for_write();
+      const Span<float4> rgb_span = top_rgb_packed.as_span();
+      const Span<float2> alpha_span = top_alpha_packed.as_span();
+      const bool has_alpha = !alpha_span.is_empty();
+      storage_undo::push_attribute_modified_and_apply<float4>(
+          storage_undo::StorageTarget::Top,
+          name,
+          type,
+          dst_top,
+          [&](const int start, const int end) {
+            for (int i = start; i < end; i++) {
+              if (is_nonzero_diff(rgb_span[i])) {
+                return true;
+              }
+            }
+            if (has_alpha) {
+              for (int i = start; i < end; i++) {
+                if (is_nonzero_diff(alpha_span[i])) {
+                  return true;
+                }
+              }
+            }
+            return false;
+          },
+          [&](const int start, const int end) {
+            const IndexRange range(start, end - start);
+            const MutableSpan<float4> dst_slice = dst_top.slice(range);
+            bke::multiresolution::apply_color_propagation_range(
+                dst_slice.as_span(),
+                rgb_span.slice(range),
+                has_alpha ? alpha_span.slice(range) : Span<float2>(),
+                dst_slice);
+          });
       return;
     }
   }
 
-  Array<T> top_delta(top_attr.size());
+  Array<T> top_delta(top_verts_num);
   subdivide_attr(curr_delta.as_span(), top_delta.as_mutable_span());
 
-  storage_undo::push_attribute_modified_delta(
-      storage_undo::StorageTarget::Top, name, type, top_attr.as_span(), top_delta.as_span());
-
-  apply_delta(top_attr, top_delta.as_span(), clamp);
+  const MutableSpan<T> dst_top = get_top_attr_for_write();
+  const Span<T> delta_span = top_delta.as_span();
+  storage_undo::push_attribute_modified_and_apply<T>(
+      storage_undo::StorageTarget::Top,
+      name,
+      type,
+      dst_top,
+      [&](const int start, const int end) {
+        for (int i = start; i < end; i++) {
+          if (is_nonzero_diff(delta_span[i])) {
+            return true;
+          }
+        }
+        return false;
+      },
+      [&](const int start, const int end) {
+        if (clamp) {
+          for (int i = start; i < end; i++) {
+            dst_top[i] = math::clamp(dst_top[i] + delta_span[i], 0.0f, 1.0f);
+          }
+        }
+        else {
+          for (int i = start; i < end; i++) {
+            dst_top[i] += delta_span[i];
+          }
+        }
+      });
 }
 
 static void propagate_from_base(const Mesh &base_mesh,
@@ -363,48 +404,54 @@ static void propagate_from_base(const Mesh &base_mesh,
   bke::AttributeAccessor attributes = base_mesh.attributes();
   const bke::multiresolution::OffsetsSpan empty_offsets{bke::multiresolution::Offsets()};
 
-  propagate_to_top<float3>(base_mesh,
-                           multires,
-                           0,
-                           multires.top_level,
-                           empty_offsets,
-                           top_offsets,
-                           "position",
-                           bke::AttrType::Float3,
-                           base_mesh.vert_positions(),
-                           multires.top_base_positions_for_write(),
-                           false);
+  propagate_to_top<float3>(
+      base_mesh,
+      multires,
+      0,
+      multires.top_level,
+      empty_offsets,
+      top_offsets,
+      "position",
+      bke::AttrType::Float3,
+      base_mesh.vert_positions(),
+      multires.top_base_positions(),
+      [&]() { return multires.top_base_positions_for_write(); },
+      false);
 
   const VArraySpan<float> masks = *attributes.lookup<float>(".sculpt_mask",
                                                             bke::AttrDomain::Point);
   if (!masks.is_empty()) {
-    propagate_to_top<float>(base_mesh,
-                            multires,
-                            0,
-                            multires.top_level,
-                            empty_offsets,
-                            top_offsets,
-                            ".sculpt_mask",
-                            bke::AttrType::Float,
-                            masks,
-                            multires.top_masks_for_write(),
-                            true);
+    propagate_to_top<float>(
+        base_mesh,
+        multires,
+        0,
+        multires.top_level,
+        empty_offsets,
+        top_offsets,
+        ".sculpt_mask",
+        bke::AttrType::Float,
+        masks,
+        multires.top_masks(),
+        [&]() { return multires.top_masks_for_write(); },
+        true);
   }
 
   const VArraySpan<ColorGeometry4f> base_colors = *attributes.lookup<ColorGeometry4f>(
       base_mesh.active_color_attribute, bke::AttrDomain::Point);
   if (!base_colors.is_empty()) {
-    propagate_to_top<float4>(base_mesh,
-                             multires,
-                             0,
-                             multires.top_level,
-                             empty_offsets,
-                             top_offsets,
-                             "Color",
-                             bke::AttrType::ColorFloat,
-                             base_colors.cast<float4>(),
-                             multires.top_colors_for_write(),
-                             true);
+    propagate_to_top<float4>(
+        base_mesh,
+        multires,
+        0,
+        multires.top_level,
+        empty_offsets,
+        top_offsets,
+        "Color",
+        bke::AttrType::ColorFloat,
+        base_colors.cast<float4>(),
+        multires.top_colors(),
+        [&]() { return multires.top_colors_for_write(); },
+        true);
   }
 
   for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
@@ -412,19 +459,21 @@ static void propagate_from_base(const Mesh &base_mesh,
     const VArraySpan<float3> displacements = *attributes.lookup<float3>(attr_name,
                                                                         bke::AttrDomain::Point);
     if (!displacements.is_empty()) {
-      MutableSpan<float3> top_displacements = bke::sculpt_layer::layer_top_displacements_for_write(
-          base_mesh, layer.name);
-      propagate_to_top<float3>(base_mesh,
-                               multires,
-                               0,
-                               multires.top_level,
-                               empty_offsets,
-                               top_offsets,
-                               attr_name,
-                               bke::AttrType::Float3,
-                               displacements,
-                               top_displacements,
-                               false);
+      propagate_to_top<float3>(
+          base_mesh,
+          multires,
+          0,
+          multires.top_level,
+          empty_offsets,
+          top_offsets,
+          attr_name,
+          bke::AttrType::Float3,
+          displacements,
+          bke::sculpt_layer::layer_top_displacements(base_mesh, layer.name),
+          [&]() {
+            return bke::sculpt_layer::layer_top_displacements_for_write(base_mesh, layer.name);
+          },
+          false);
     }
   }
 }
@@ -440,45 +489,51 @@ static void propagate_curr_to_top(const Mesh &base_mesh,
   const bool color_dirty = multires.runtime == nullptr || multires.runtime->curr_colors_dirty;
 
   if (pos_dirty) {
-    propagate_to_top<float3>(base_mesh,
-                             multires,
-                             curr_lvl,
-                             multires.top_level,
-                             curr_offsets,
-                             top_offsets,
-                             "position",
-                             bke::AttrType::Float3,
-                             multires.base_positions(),
-                             multires.top_base_positions_for_write(),
-                             false);
+    propagate_to_top<float3>(
+        base_mesh,
+        multires,
+        curr_lvl,
+        multires.top_level,
+        curr_offsets,
+        top_offsets,
+        "position",
+        bke::AttrType::Float3,
+        multires.base_positions(),
+        multires.top_base_positions(),
+        [&]() { return multires.top_base_positions_for_write(); },
+        false);
   }
 
   if (!multires.masks().is_empty() && mask_dirty) {
-    propagate_to_top<float>(base_mesh,
-                            multires,
-                            curr_lvl,
-                            multires.top_level,
-                            curr_offsets,
-                            top_offsets,
-                            ".sculpt_mask",
-                            bke::AttrType::Float,
-                            multires.masks(),
-                            multires.top_masks_for_write(),
-                            true);
+    propagate_to_top<float>(
+        base_mesh,
+        multires,
+        curr_lvl,
+        multires.top_level,
+        curr_offsets,
+        top_offsets,
+        ".sculpt_mask",
+        bke::AttrType::Float,
+        multires.masks(),
+        multires.top_masks(),
+        [&]() { return multires.top_masks_for_write(); },
+        true);
   }
 
   if (!multires.colors().is_empty() && color_dirty) {
-    propagate_to_top<float4>(base_mesh,
-                             multires,
-                             curr_lvl,
-                             multires.top_level,
-                             curr_offsets,
-                             top_offsets,
-                             "Color",
-                             bke::AttrType::ColorFloat,
-                             multires.colors(),
-                             multires.top_colors_for_write(),
-                             true);
+    propagate_to_top<float4>(
+        base_mesh,
+        multires,
+        curr_lvl,
+        multires.top_level,
+        curr_offsets,
+        top_offsets,
+        "Color",
+        bke::AttrType::ColorFloat,
+        multires.colors(),
+        multires.top_colors(),
+        [&]() { return multires.top_colors_for_write(); },
+        true);
   }
 
   for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
@@ -491,19 +546,21 @@ static void propagate_curr_to_top(const Mesh &base_mesh,
     if (multires.runtime != nullptr && !multires.runtime->is_curr_layer_dirty(attr_name)) {
       continue;
     }
-    MutableSpan<float3> top_displacements = bke::sculpt_layer::layer_top_displacements_for_write(
-        base_mesh, layer.name);
-    propagate_to_top<float3>(base_mesh,
-                             multires,
-                             curr_lvl,
-                             multires.top_level,
-                             curr_offsets,
-                             top_offsets,
-                             attr_name,
-                             bke::AttrType::Float3,
-                             displacements,
-                             top_displacements,
-                             false);
+    propagate_to_top<float3>(
+        base_mesh,
+        multires,
+        curr_lvl,
+        multires.top_level,
+        curr_offsets,
+        top_offsets,
+        attr_name,
+        bke::AttrType::Float3,
+        displacements,
+        bke::sculpt_layer::layer_top_displacements(base_mesh, layer.name),
+        [&]() {
+          return bke::sculpt_layer::layer_top_displacements_for_write(base_mesh, layer.name);
+        },
+        false);
   }
 }
 
@@ -637,8 +694,92 @@ void downsample_to_level(Mesh &base_mesh,
   }
 }
 
+static void downsample_curr_to_base(Mesh &base_mesh,
+                                    const Multiresolution &multires,
+                                    const Span<int> curr_vert_offsets)
+{
+  bke::MutableAttributeAccessor attributes = base_mesh.attributes_for_write();
+
+  Multiresolution::downsample_to_base<float3>(
+      curr_vert_offsets, multires.base_positions(), base_mesh.vert_positions_for_write());
+
+  const Span<float> curr_masks = multires.masks();
+  if (!curr_masks.is_empty()) {
+    bke::SpanAttributeWriter<float> base_masks = attributes.ensure_for_write_span<float>(
+        ".sculpt_mask", bke::AttrDomain::Point);
+    Multiresolution::downsample_to_base<float>(curr_vert_offsets, curr_masks, base_masks.span);
+    base_masks.finish();
+  }
+
+  const Span<float4> curr_colors = multires.colors();
+  if (!curr_colors.is_empty()) {
+    bke::SpanAttributeWriter<ColorGeometry4f> base_colors =
+        attributes.lookup_or_add_for_write_span<ColorGeometry4f>(base_mesh.active_color_attribute,
+                                                                 bke::AttrDomain::Point);
+    Multiresolution::downsample_to_base<float4>(
+        curr_vert_offsets, curr_colors, base_colors.span.cast<float4>());
+    base_colors.finish();
+  }
+
+  for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
+    const std::string attr_name = bke::sculpt_layer::attr_name_from_layer_name(layer.name);
+    const Span<float3> curr_displacements = multires.attribute<float3>(attr_name);
+    if (!curr_displacements.is_empty()) {
+      bke::SpanAttributeWriter<float3> displacements =
+          attributes.lookup_or_add_for_write_span<float3>(attr_name, bke::AttrDomain::Point);
+      Multiresolution::downsample_to_base<float3>(
+          curr_vert_offsets, curr_displacements, displacements.span);
+      displacements.finish();
+    }
+  }
+
+  base_mesh.tag_positions_changed();
+}
+
+static void downsample_curr_to_level(Mesh &base_mesh,
+                                     Multiresolution &multires,
+                                     const int src_lvl,
+                                     const bke::multiresolution::OffsetsSpan curr_offsets,
+                                     const int target_lvl)
+{
+  BLI_assert(target_lvl > 0 && target_lvl < src_lvl);
+  BLI_assert(multires.curr_level == target_lvl);
+
+  const bke::multiresolution::BaseTopology target_base = multires.get_base_topology(base_mesh,
+                                                                                    target_lvl);
+  const bke::multiresolution::Offsets target_offsets = Multiresolution::build_table_offsets(
+      multires, target_base, target_lvl);
+  bke::AttributeStorage &curr_storage = multires.curr_attribute_storage.wrap();
+  const int target_verts_num = multires.verts_num();
+
+  auto downsample_curr_attr = [&]<typename T>(const StringRef name,
+                                              const bke::AttrType attr_type) {
+    std::optional<bke::GList> src_data = grab_array_data(curr_storage, name);
+    if (!src_data) {
+      return;
+    }
+    const Span<T> src = get_array_span<T>(*src_data);
+    curr_storage.remove(name);
+    if (!src.is_empty()) {
+      const MutableSpan<T> dst = add_uninitialized_attr<T>(
+          curr_storage, name, bke::AttrDomain::Point, attr_type, target_verts_num);
+      multires.downsample_to<T>(
+          base_mesh, src_lvl, curr_offsets, src, target_lvl, target_offsets, dst);
+    }
+  };
+
+  downsample_curr_attr.template operator()<float3>("position", bke::AttrType::Float3);
+  downsample_curr_attr.template operator()<float>(".sculpt_mask", bke::AttrType::Float);
+  downsample_curr_attr.template operator()<float4>("Color", bke::AttrType::ColorFloat);
+
+  for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
+    const std::string attr_name = bke::sculpt_layer::attr_name_from_layer_name(layer.name);
+    downsample_curr_attr.template operator()<float3>(attr_name, bke::AttrType::Float3);
+  }
+}
+
 template<typename T>
-static void downsample_face_attr(const Multiresolution &multires,
+static bool downsample_face_attr(const Multiresolution &multires,
                                  const Mesh &base_mesh,
                                  const int from_lvl,
                                  const Span<T> src,
@@ -646,10 +787,10 @@ static void downsample_face_attr(const Multiresolution &multires,
                                  const MutableSpan<T> dst)
 {
   if constexpr (std::is_same_v<T, int>) {
-    multires.downsample_face_sets(base_mesh, from_lvl, src, to_lvl, dst);
+    return multires.downsample_face_sets(base_mesh, from_lvl, src, to_lvl, dst);
   }
   else {
-    multires.downsample_hidden_faces(base_mesh, from_lvl, src, to_lvl, dst);
+    return multires.downsample_hidden_faces(base_mesh, from_lvl, src, to_lvl, dst);
   }
 }
 
@@ -731,13 +872,112 @@ static void switch_face_attribute(Mesh &base_mesh,
   }
 
   auto downsample_with_undo = [&](const MutableSpan<T> dst) {
-    downsample_face_attr<T>(multires, base_mesh, src_lvl, src, target_lvl, dst);
-    if (storage_undo::is_active()) {
-      Array<T> roundtrip(src.size());
-      subdivide_face_attr<T>(
-          multires, base_mesh, target_lvl, dst, src_lvl, roundtrip.as_mutable_span());
-      storage_undo::push_face_modified(attr_name, attr_type, src, roundtrip.as_span());
+    const bool any_loss = downsample_face_attr<T>(
+        multires, base_mesh, src_lvl, src, target_lvl, dst);
+    if (!any_loss || !storage_undo::is_active()) {
+      return;
     }
+
+    const Span<T> dst_as_span = dst.as_span();
+    const bool all_quads = multires.base_all_quads;
+
+    if (target_lvl == 0) {
+      if (all_quads) {
+        const int fine_shift = 2 * src_lvl;
+        storage_undo::push_face_modified<T>(
+            attr_name, attr_type, src, [&](const int start, const int end) {
+              for (int i = start; i < end; i++) {
+                if (src[i] != dst_as_span[i >> fine_shift]) {
+                  return true;
+                }
+              }
+              return false;
+            });
+      }
+      else {
+        const Span<int> corner_to_face = base_mesh.corner_to_face_map();
+        const int corner_shift = 2 * (src_lvl - 1);
+        storage_undo::push_face_modified<T>(
+            attr_name, attr_type, src, [&](const int start, const int end) {
+              for (int i = start; i < end; i++) {
+                if (src[i] != dst_as_span[corner_to_face[i >> corner_shift]]) {
+                  return true;
+                }
+              }
+              return false;
+            });
+      }
+      return;
+    }
+
+    const int shift = all_quads ? 0 : 1;
+    const int from_base_rel = math::max(0, multires.base_level(src_lvl) - shift);
+    const int to_base_rel = math::max(0, multires.base_level(target_lvl) - shift);
+    const int delta_from = (src_lvl - shift) - from_base_rel;
+    const int delta_to = (target_lvl - shift) - to_base_rel;
+    const int step = src_lvl - target_lvl;
+
+    const int fine_quad_shift = 2 * delta_from;
+    const int fine_quad_mask = (1 << fine_quad_shift) - 1;
+    const int fine_side_mask = (1 << delta_from) - 1;
+    const int coarse_quad_shift = 2 * delta_to;
+
+    if (from_base_rel == to_base_rel) {
+      storage_undo::push_face_modified<T>(
+          attr_name, attr_type, src, [&](const int start, const int end) {
+            for (int i = start; i < end; i++) {
+              const int quad_idx = i >> fine_quad_shift;
+              const int local = i & fine_quad_mask;
+              const int coarse_r = (local >> delta_from) >> step;
+              const int coarse_c = (local & fine_side_mask) >> step;
+              const int dst_idx = (quad_idx << coarse_quad_shift) | (coarse_r << delta_to) |
+                                  coarse_c;
+              if (src[i] != dst_as_span[dst_idx]) {
+                return true;
+              }
+            }
+            return false;
+          });
+      return;
+    }
+
+    const int from_base_quad_shift = 2 * from_base_rel;
+    const int from_base_quad_mask = (1 << from_base_quad_shift) - 1;
+    const int from_base_side_mask = (1 << from_base_rel) - 1;
+    const int to_base_quad_shift = 2 * to_base_rel;
+    const int coarse_side_mask = (1 << delta_to) - 1;
+
+    storage_undo::push_face_modified<T>(
+        attr_name, attr_type, src, [&](const int start, const int end) {
+          for (int i = start; i < end; i++) {
+            const int fine_base_face = i >> fine_quad_shift;
+            const int local = i & fine_quad_mask;
+            const int sub_r = local >> delta_from;
+            const int sub_c = local & fine_side_mask;
+
+            const int root_quad = fine_base_face >> from_base_quad_shift;
+            const int base_local = fine_base_face & from_base_quad_mask;
+            const int base_r = base_local >> from_base_rel;
+            const int base_c = base_local & from_base_side_mask;
+
+            const int r_dst = ((base_r << delta_from) | sub_r) >> step;
+            const int c_dst = ((base_c << delta_from) | sub_c) >> step;
+
+            const int dst_base_r = r_dst >> delta_to;
+            const int dst_base_c = c_dst >> delta_to;
+            const int dst_sub_r = r_dst & coarse_side_mask;
+            const int dst_sub_c = c_dst & coarse_side_mask;
+
+            const int dst_base_face = (root_quad << to_base_quad_shift) |
+                                      (dst_base_r << to_base_rel) | dst_base_c;
+            const int dst_idx = (dst_base_face << coarse_quad_shift) | (dst_sub_r << delta_to) |
+                                dst_sub_c;
+            if (src[i] != dst_as_span[dst_idx]) {
+              return true;
+            }
+          }
+          return false;
+        });
   };
 
   if (target_lvl == 0) {
@@ -789,12 +1029,17 @@ void switch_level(Object &ob, const int target_lvl)
   const bool from_top = (src_lvl == multires.top_level);
   const bool to_top = (target_lvl == multires.top_level);
   const bool from_base = (src_lvl == 0);
+  const bool curr_clean = !from_top && !from_base && multires.runtime != nullptr &&
+                          !multires.runtime->has_curr_dirty();
+  const bool downsample_from_curr = curr_clean && target_lvl < src_lvl &&
+                                    !multires.base_positions().is_empty();
 
   auto clear_sculpt_caches = [&]() {
     BKE_sculptsession_free_pbvh(ob);
     multires.clear_sculpt_data();
   };
 
+  bke::multiresolution::Offsets curr_offsets;
   bke::multiresolution::Offsets top_offsets;
 
   if (from_top) {
@@ -802,20 +1047,23 @@ void switch_level(Object &ob, const int target_lvl)
     clear_sculpt_caches();
   }
   else {
-    const bke::multiresolution::Offsets curr_offsets = from_base ?
-                                                           bke::multiresolution::Offsets{} :
-                                                           steal_or_build_offsets(
-                                                               ss, base_mesh, multires, src_lvl);
+    const bool need_curr_offsets = (!from_base && !curr_clean) || downsample_from_curr;
+    if (need_curr_offsets) {
+      curr_offsets = steal_or_build_offsets(ss, base_mesh, multires, src_lvl);
+    }
     clear_sculpt_caches();
 
-    const bke::multiresolution::BaseTopology top_base = multires.get_base_topology(
-        base_mesh, multires.top_level);
-    top_offsets = Multiresolution::build_table_offsets(multires, top_base, multires.top_level);
+    const bool need_top_offsets = from_base || !curr_clean || (!to_top && !downsample_from_curr);
+    if (need_top_offsets) {
+      const bke::multiresolution::BaseTopology top_base = multires.get_base_topology(
+          base_mesh, multires.top_level);
+      top_offsets = Multiresolution::build_table_offsets(multires, top_base, multires.top_level);
+    }
 
     if (from_base) {
       propagate_from_base(base_mesh, top_offsets);
     }
-    else {
+    else if (!curr_clean) {
       propagate_curr_to_top(base_mesh, multires, src_lvl, curr_offsets, top_offsets);
     }
   }
@@ -823,14 +1071,26 @@ void switch_level(Object &ob, const int target_lvl)
   if (to_top) {
     multires.curr_level = multires.top_level;
     multires.sculpt_level = multires.top_level;
+    clear_curr_vertex_attributes(base_mesh, multires);
+  }
+  else if (downsample_from_curr) {
+    if (target_lvl == 0) {
+      downsample_curr_to_base(base_mesh, multires, curr_offsets.verts);
+      multires.curr_level = 0;
+      multires.sculpt_level = 0;
+      clear_curr_vertex_attributes(base_mesh, multires);
+    }
+    else {
+      multires.curr_level = target_lvl;
+      multires.sculpt_level = target_lvl;
+      downsample_curr_to_level(base_mesh, multires, src_lvl, curr_offsets, target_lvl);
+    }
   }
   else {
     multires.curr_level = target_lvl;
     multires.sculpt_level = target_lvl;
-  }
-  clear_curr_vertex_attributes(base_mesh, multires);
+    clear_curr_vertex_attributes(base_mesh, multires);
 
-  if (!to_top) {
     if (target_lvl == 0) {
       downsample_to_base(base_mesh, top_offsets.verts);
     }
@@ -870,16 +1130,15 @@ void flush(Object &object)
   multires.clear_sculpt_data();
 
   const int src_lvl = multires.curr_level;
-
   const bke::multiresolution::BaseTopology top_base = multires.get_base_topology(
       base_mesh, multires.top_level);
-  bke::multiresolution::Offsets top_offsets = Multiresolution::build_table_offsets(
+  const bke::multiresolution::Offsets top_offsets = Multiresolution::build_table_offsets(
       multires, top_base, multires.top_level);
 
   if (src_lvl < multires.top_level && !multires.base_positions().is_empty()) {
     const bke::multiresolution::BaseTopology curr_base = multires.get_base_topology(base_mesh,
                                                                                     src_lvl);
-    bke::multiresolution::Offsets curr_offsets = Multiresolution::build_table_offsets(
+    const bke::multiresolution::Offsets curr_offsets = Multiresolution::build_table_offsets(
         multires, curr_base, src_lvl);
     propagate_curr_to_top(base_mesh, multires, src_lvl, curr_offsets, top_offsets);
   }
@@ -933,7 +1192,7 @@ void ensure_curr_storage(Object &object)
 
   const bke::multiresolution::BaseTopology top_base = multires.get_base_topology(
       base_mesh, multires.top_level);
-  bke::multiresolution::Offsets top_offsets = Multiresolution::build_table_offsets(
+  const bke::multiresolution::Offsets top_offsets = Multiresolution::build_table_offsets(
       multires, top_base, multires.top_level);
 
   propagate_from_base(base_mesh, top_offsets);

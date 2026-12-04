@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "BLI_function_ref.hh"
+
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
@@ -55,10 +57,24 @@ bool push_attribute_modified_delta(const StorageTarget target,
                                    const Span<T> delta);
 
 template<typename T>
+bool push_attribute_modified_and_apply(const StorageTarget target,
+                                       const StringRef attr_name,
+                                       const bke::AttrType type,
+                                       const MutableSpan<T> attr,
+                                       FunctionRef<bool(int start, int end)> is_block_dirty,
+                                       FunctionRef<void(int start, int end)> apply_block);
+
+template<typename T>
 void push_face_modified(const StringRef attr_name,
                         const bke::AttrType type,
                         const Span<T> src,
                         const Span<T> roundtrip);
+
+template<typename T>
+void push_face_modified(const StringRef attr_name,
+                        const bke::AttrType type,
+                        const Span<T> src,
+                        FunctionRef<bool(int start, int end)> is_block_dirty);
 
 template<typename T>
 void push_face_deleted(const StringRef attr_name,

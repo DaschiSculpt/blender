@@ -242,7 +242,7 @@ struct Multiresolution {
                                  const Span<T> from_attr,
                                  const MutableSpan<T> to_attr);
 
-  void downsample_face_sets(const Mesh &base_mesh,
+  bool downsample_face_sets(const Mesh &base_mesh,
                             const int from_lvl,
                             const Span<int> from_face_sets,
                             const int to_lvl,
@@ -253,7 +253,7 @@ struct Multiresolution {
                             const MutableSpan<int> to_face_sets,
                             const Span<int> root_quads) const;
 
-  void downsample_hidden_faces(const Mesh &base_mesh,
+  bool downsample_hidden_faces(const Mesh &base_mesh,
                                const int from_lvl,
                                const Span<bool> from_hidden_faces,
                                const int to_lvl,

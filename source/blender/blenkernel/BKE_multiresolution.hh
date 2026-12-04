@@ -167,6 +167,7 @@ struct MultiresolutionRuntime {
 
   void tag_curr_attr(const StringRef name);
   bool is_curr_layer_dirty(const StringRef attr_name) const;
+  bool has_curr_dirty() const;
   void clear_curr_dirty();
   void clear_sculpt_data();
 
@@ -213,6 +214,10 @@ void calc_mask_propagation(Span<float> old_masks,
                            Span<float> new_masks,
                            MutableSpan<float2> r_packed);
 
+void apply_mask_propagation_range(Span<float> old_masks,
+                                  Span<float2> packed,
+                                  MutableSpan<float> r_new_masks);
+
 void apply_mask_propagation(Span<float> old_masks,
                             Span<float2> packed,
                             MutableSpan<float> r_new_masks);
@@ -224,6 +229,11 @@ bool calc_color_propagation_rgb(Span<float4> old_colors,
 void calc_color_propagation_alpha(Span<float4> old_colors,
                                   Span<float4> new_colors,
                                   MutableSpan<float2> r_alpha_packed);
+
+void apply_color_propagation_range(Span<float4> old_colors,
+                                   Span<float4> rgb_packed,
+                                   Span<float2> alpha_packed,
+                                   MutableSpan<float4> r_new_colors);
 
 void apply_color_propagation(Span<float4> old_colors,
                              Span<float4> rgb_packed,

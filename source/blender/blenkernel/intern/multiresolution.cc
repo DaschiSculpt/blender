@@ -1066,6 +1066,12 @@ bool MultiresolutionRuntime::is_curr_layer_dirty(const StringRef attr_name) cons
   return curr_dirty_layers.contains(std::string(attr_name));
 }
 
+bool MultiresolutionRuntime::has_curr_dirty() const
+{
+  return curr_positions_dirty || curr_masks_dirty || curr_colors_dirty || curr_all_layers_dirty ||
+         !curr_dirty_layers.is_empty();
+}
+
 void MultiresolutionRuntime::clear_curr_dirty()
 {
   curr_positions_dirty = false;
@@ -1546,6 +1552,20 @@ void calc_mask_propagation(const Span<float> old_masks,
   });
 }
 
+void apply_mask_propagation_range(const Span<float> old_masks,
+                                  const Span<float2> packed,
+                                  const MutableSpan<float> r_new_masks)
+{
+  BLI_assert(old_masks.size() == packed.size());
+  BLI_assert(old_masks.size() == r_new_masks.size());
+
+  for (const int i : old_masks.index_range()) {
+    const float2 p = packed[i];
+    const float inv_alpha = 1.0f - math::clamp(p.y, 0.0f, 1.0f);
+    r_new_masks[i] = math::clamp(inv_alpha * old_masks[i] + p.x, 0.0f, 1.0f);
+  }
+}
+
 void apply_mask_propagation(const Span<float> old_masks,
                             const Span<float2> packed,
                             const MutableSpan<float> r_new_masks)
@@ -1554,11 +1574,8 @@ void apply_mask_propagation(const Span<float> old_masks,
   BLI_assert(old_masks.size() == r_new_masks.size());
 
   threading::parallel_for(old_masks.index_range(), 8192, [&](const IndexRange range) {
-    for (const int i : range) {
-      const float2 p = packed[i];
-      const float inv_alpha = 1.0f - math::clamp(p.y, 0.0f, 1.0f);
-      r_new_masks[i] = math::clamp(inv_alpha * old_masks[i] + p.x, 0.0f, 1.0f);
-    }
+    apply_mask_propagation_range(
+        old_masks.slice(range), packed.slice(range), r_new_masks.slice(range));
   });
 }
 
@@ -1608,6 +1625,33 @@ void calc_color_propagation_alpha(const Span<float4> old_colors,
   });
 }
 
+void apply_color_propagation_range(const Span<float4> old_colors,
+                                   const Span<float4> rgb_packed,
+                                   const Span<float2> alpha_packed,
+                                   const MutableSpan<float4> r_new_colors)
+{
+  BLI_assert(old_colors.size() == rgb_packed.size());
+  BLI_assert(old_colors.size() == r_new_colors.size());
+  BLI_assert(alpha_packed.is_empty() || alpha_packed.size() == old_colors.size());
+
+  const bool has_alpha = !alpha_packed.is_empty();
+  for (const int i : old_colors.index_range()) {
+    const float4 old_color = old_colors[i];
+    const float4 rgb = rgb_packed[i];
+    const float inv_alpha_rgb = 1.0f - math::clamp(rgb.w, 0.0f, 1.0f);
+
+    float out_alpha = old_color.w;
+    if (has_alpha) {
+      const float2 a = alpha_packed[i];
+      const float inv_alpha_w = 1.0f - math::clamp(a.y, 0.0f, 1.0f);
+      out_alpha = math::clamp(inv_alpha_w * old_color.w + a.x, 0.0f, 1.0f);
+    }
+
+    const float3 out_rgb = math::clamp(inv_alpha_rgb * old_color.xyz() + rgb.xyz(), 0.0f, 1.0f);
+    r_new_colors[i] = float4(out_rgb, out_alpha);
+  }
+}
+
 void apply_color_propagation(const Span<float4> old_colors,
                              const Span<float4> rgb_packed,
                              const Span<float2> alpha_packed,
@@ -1619,21 +1663,10 @@ void apply_color_propagation(const Span<float4> old_colors,
 
   const bool has_alpha = !alpha_packed.is_empty();
   threading::parallel_for(old_colors.index_range(), 8192, [&](const IndexRange range) {
-    for (const int i : range) {
-      const float4 old_color = old_colors[i];
-      const float4 rgb = rgb_packed[i];
-      const float inv_alpha_rgb = 1.0f - math::clamp(rgb.w, 0.0f, 1.0f);
-
-      float out_alpha = old_color.w;
-      if (has_alpha) {
-        const float2 a = alpha_packed[i];
-        const float inv_alpha_w = 1.0f - math::clamp(a.y, 0.0f, 1.0f);
-        out_alpha = math::clamp(inv_alpha_w * old_color.w + a.x, 0.0f, 1.0f);
-      }
-
-      const float3 out_rgb = math::clamp(inv_alpha_rgb * old_color.xyz() + rgb.xyz(), 0.0f, 1.0f);
-      r_new_colors[i] = float4(out_rgb, out_alpha);
-    }
+    apply_color_propagation_range(old_colors.slice(range),
+                                  rgb_packed.slice(range),
+                                  has_alpha ? alpha_packed.slice(range) : Span<float2>(),
+                                  r_new_colors.slice(range));
   });
 }
 
@@ -3788,7 +3821,7 @@ Offsets Multiresolution::build_table_offsets(const Multiresolution &multires,
                                              const bke::multiresolution::BaseTopology &base_topo,
                                              const int lvl)
 {
-  auto atomic_min = [&](std::atomic<int> &a, int value) {
+  auto atomic_min = [&](std::atomic<int> &a, const int value) {
     int curr = a.load(std::memory_order_relaxed);
     while (value < curr && !a.compare_exchange_weak(curr, value, std::memory_order_relaxed)) {
     }
@@ -3802,6 +3835,9 @@ Offsets Multiresolution::build_table_offsets(const Multiresolution &multires,
   const Span<int> corner_verts = base_topo.corner_verts;
   const Span<int> corner_edges = base_topo.corner_edges;
   const int nodes_num = bvh_face_counts.size();
+  if (nodes_num == 0) {
+    return {};
+  }
 
   Array<int> leaf_offsets(nodes_num);
   {
@@ -3821,7 +3857,7 @@ Offsets Multiresolution::build_table_offsets(const Multiresolution &multires,
   Array<std::atomic<int>> vert_owner(verts_num);
   threading::memory_bandwidth_bound_task(vert_owner.as_span().size_in_bytes(), [&]() {
     threading::parallel_for(IndexRange(verts_num), 8192, [&](const IndexRange range) {
-      for (int i : range) {
+      for (const int i : range) {
         vert_owner[i].store(INT_MAX, std::memory_order_relaxed);
       }
     });
@@ -3830,14 +3866,12 @@ Offsets Multiresolution::build_table_offsets(const Multiresolution &multires,
   Array<std::atomic<int>> edge_owner(edges_num);
   threading::memory_bandwidth_bound_task(edge_owner.as_span().size_in_bytes(), [&]() {
     threading::parallel_for(IndexRange(edges_num), 8192, [&](const IndexRange range) {
-      for (int i : range) {
+      for (const int i : range) {
         edge_owner[i].store(INT_MAX, std::memory_order_relaxed);
       }
     });
   });
 
-  Array<Set<int>> unique_verts(nodes_num);
-  Array<Set<int>> unique_edges(nodes_num);
   threading::parallel_for(IndexRange(nodes_num), 8, [&](const IndexRange range) {
     for (const int i : range) {
       const Span<int> node_faces_i = node_faces(i);
@@ -3846,57 +3880,71 @@ Offsets Multiresolution::build_table_offsets(const Multiresolution &multires,
       }
       for (const int face_idx : node_faces_i) {
         const IndexRange face = faces[face_idx];
-        unique_verts[i].add_multiple(corner_verts.slice(face));
-        unique_edges[i].add_multiple(corner_edges.slice(face));
-      }
-      for (const int vert : unique_verts[i]) {
-        atomic_min(vert_owner[vert], i);
-      }
-      for (const int edge : unique_edges[i]) {
-        atomic_min(edge_owner[edge], i);
+        for (const int vert : corner_verts.slice(face)) {
+          atomic_min(vert_owner[vert], i);
+        }
+        for (const int edge : corner_edges.slice(face)) {
+          atomic_min(edge_owner[edge], i);
+        }
       }
     }
   });
+
+  Array<int> vert_counts(nodes_num, 0);
+  for (const int v : IndexRange(verts_num)) {
+    const int owner = vert_owner[v].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      vert_counts[owner]++;
+    }
+  }
+
+  Array<int> edge_counts(nodes_num, 0);
+  for (const int e : IndexRange(edges_num)) {
+    const int owner = edge_owner[e].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      edge_counts[owner]++;
+    }
+  }
 
   const int base_lvl = multires.base_level(lvl);
   const int virtual_lvl = lvl - base_lvl;
   const int verts_per_edge = Multiresolution::grid_size(virtual_lvl);
   const int verts_per_face = verts_per_edge * verts_per_edge;
 
-  Array<int> node_position_offset(nodes_num);
+  Array<int> node_vert_cursor(nodes_num);
+  Array<int> node_edge_cursor(nodes_num);
+  Array<int> node_face_offset(nodes_num);
   int global_offset = 0;
-  Array<Vector<int>> owned_verts(nodes_num);
-  Array<Vector<int>> owned_edges(nodes_num);
 
-  for (int i = 0; i < nodes_num; i++) {
-    const Span<int> node_faces_i = node_faces(i);
-    if (node_faces_i.is_empty()) {
-      node_position_offset[i] = global_offset;
-      continue;
-    }
-    for (const int vert : unique_verts[i]) {
-      if (vert_owner[vert].load(std::memory_order_relaxed) == i) {
-        owned_verts[i].append(vert);
-      }
-    }
-    std::sort(owned_verts[i].begin(), owned_verts[i].end());
-
-    for (const int edge : unique_edges[i]) {
-      if (edge_owner[edge].load(std::memory_order_relaxed) == i) {
-        owned_edges[i].append(edge);
-      }
-    }
-    std::sort(owned_edges[i].begin(), owned_edges[i].end());
-
-    node_position_offset[i] = global_offset;
-    global_offset += owned_verts[i].size() + owned_edges[i].size() * verts_per_edge +
-                     node_faces_i.size() * verts_per_face;
+  for (const int i : IndexRange(nodes_num)) {
+    const int face_count = math::max(0, bvh_face_counts[i]);
+    node_vert_cursor[i] = global_offset;
+    global_offset += vert_counts[i];
+    node_edge_cursor[i] = global_offset;
+    global_offset += edge_counts[i] * verts_per_edge;
+    node_face_offset[i] = global_offset;
+    global_offset += face_count * verts_per_face;
   }
 
   Offsets offsets;
-  offsets.verts.reinitialize(base_topo.verts_num);
-  offsets.edges.reinitialize(base_topo.edges_num);
+  offsets.verts.reinitialize(verts_num);
+  offsets.edges.reinitialize(edges_num);
   offsets.faces.reinitialize(base_topo.faces_num);
+
+  for (const int v : IndexRange(verts_num)) {
+    const int owner = vert_owner[v].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      offsets.verts[v] = node_vert_cursor[owner]++;
+    }
+  }
+
+  for (const int e : IndexRange(edges_num)) {
+    const int owner = edge_owner[e].load(std::memory_order_relaxed);
+    if (owner != INT_MAX) {
+      offsets.edges[e] = node_edge_cursor[owner];
+      node_edge_cursor[owner] += verts_per_edge;
+    }
+  }
 
   threading::parallel_for(IndexRange(nodes_num), 8, [&](const IndexRange range) {
     for (const int i : range) {
@@ -3904,14 +3952,7 @@ Offsets Multiresolution::build_table_offsets(const Multiresolution &multires,
       if (node_faces_i.is_empty()) {
         continue;
       }
-      int offset = node_position_offset[i];
-      for (const int vert_idx : owned_verts[i]) {
-        offsets.verts[vert_idx] = offset++;
-      }
-      for (const int edge_idx : owned_edges[i]) {
-        offsets.edges[edge_idx] = offset;
-        offset += verts_per_edge;
-      }
+      int offset = node_face_offset[i];
       for (const int face_idx : node_faces_i) {
         offsets.faces[face_idx] = offset;
         offset += verts_per_face;
@@ -5180,7 +5221,7 @@ static bool coarse_face_value_of_span(const Span<bool> values)
 }
 
 template<typename T>
-static void downsample_face_attr_step(const int quads_num,
+static bool downsample_face_attr_step(const int quads_num,
                                       const int from_lvl,
                                       const Span<T> from_face_attr,
                                       const MutableSpan<T> to_face_attr)
@@ -5193,46 +5234,64 @@ static void downsample_face_attr_step(const int quads_num,
   const int coarse_faces_per_quad = coarse_faces_per_side * coarse_faces_per_side;
 
   if (from_lvl == 1) {
-    threading::parallel_for(IndexRange(quads_num), 2048, [&](const IndexRange range) {
-      for (const int face_idx : range) {
-        const int fine_offset = face_idx * 4;
-        to_face_attr[face_idx] = coarse_face_value_of_4(from_face_attr[fine_offset + 0],
-                                                        from_face_attr[fine_offset + 1],
-                                                        from_face_attr[fine_offset + 2],
-                                                        from_face_attr[fine_offset + 3]);
-      }
-    });
-    return;
+    return threading::parallel_reduce(
+        IndexRange(quads_num),
+        2048,
+        false,
+        [&](const IndexRange range, bool any_loss) {
+          for (const int face_idx : range) {
+            const int fine_offset = face_idx * 4;
+            const T a = from_face_attr[fine_offset + 0];
+            const T b = from_face_attr[fine_offset + 1];
+            const T c = from_face_attr[fine_offset + 2];
+            const T d = from_face_attr[fine_offset + 3];
+            to_face_attr[face_idx] = coarse_face_value_of_4(a, b, c, d);
+            if (a != b || a != c || a != d) {
+              any_loss = true;
+            }
+          }
+          return any_loss;
+        },
+        [](const bool a, const bool b) { return a || b; });
   }
 
   const int grain = math::max(1, 4096 / coarse_faces_per_quad);
 
-  threading::parallel_for(IndexRange(quads_num), grain, [&](const IndexRange range) {
-    for (const int face_idx : range) {
-      const int to_base = face_idx * coarse_faces_per_quad;
-      const int from_base = face_idx * fine_faces_per_quad;
+  return threading::parallel_reduce(
+      IndexRange(quads_num),
+      grain,
+      false,
+      [&](const IndexRange range, bool any_loss) {
+        for (const int face_idx : range) {
+          const int to_base = face_idx * coarse_faces_per_quad;
+          const int from_base = face_idx * fine_faces_per_quad;
 
-      for (const int row : IndexRange(coarse_faces_per_side)) {
-        int offset = to_base + row * coarse_faces_per_side;
-        const int row0 = from_base + 2 * row * fine_faces_per_side;
-        const int row1 = row0 + fine_faces_per_side;
+          for (const int row : IndexRange(coarse_faces_per_side)) {
+            int offset = to_base + row * coarse_faces_per_side;
+            const int row0 = from_base + 2 * row * fine_faces_per_side;
+            const int row1 = row0 + fine_faces_per_side;
 
-        for (const int col : IndexRange(coarse_faces_per_side)) {
-          const int col0 = 2 * col;
+            for (const int col : IndexRange(coarse_faces_per_side)) {
+              const int col0 = 2 * col;
 
-          const T a = from_face_attr[row0 + col0];
-          const T b = from_face_attr[row0 + col0 + 1];
-          const T c = from_face_attr[row1 + col0];
-          const T d = from_face_attr[row1 + col0 + 1];
-          to_face_attr[offset++] = coarse_face_value_of_4(a, b, c, d);
+              const T a = from_face_attr[row0 + col0];
+              const T b = from_face_attr[row0 + col0 + 1];
+              const T c = from_face_attr[row1 + col0];
+              const T d = from_face_attr[row1 + col0 + 1];
+              to_face_attr[offset++] = coarse_face_value_of_4(a, b, c, d);
+              if (a != b || a != c || a != d) {
+                any_loss = true;
+              }
+            }
+          }
         }
-      }
-    }
-  });
+        return any_loss;
+      },
+      [](const bool a, const bool b) { return a || b; });
 }
 
 template<typename T>
-static void downsample_face_attr_chain(const int num_quads,
+static bool downsample_face_attr_chain(const int num_quads,
                                        const int from_lvl,
                                        const int to_lvl,
                                        const Span<T> from_face_attr,
@@ -5241,14 +5300,14 @@ static void downsample_face_attr_chain(const int num_quads,
   BLI_assert(from_lvl > to_lvl);
 
   if (to_lvl == from_lvl - 1) {
-    downsample_face_attr_step(num_quads, from_lvl, from_face_attr, to_face_attr);
-    return;
+    return downsample_face_attr_step(num_quads, from_lvl, from_face_attr, to_face_attr);
   }
 
   const int max_buffer_size = num_quads * subfaces_per_face(from_lvl - 1);
   Array<T> buffer_a(max_buffer_size);
 
-  downsample_face_attr_step(num_quads, from_lvl, from_face_attr, buffer_a.as_mutable_span());
+  bool any_loss = downsample_face_attr_step(
+      num_quads, from_lvl, from_face_attr, buffer_a.as_mutable_span());
 
   Array<T> buffer_b;
   if (from_lvl - 1 > to_lvl + 1) {
@@ -5265,18 +5324,23 @@ static void downsample_face_attr_chain(const int num_quads,
                                               buffer_a.as_mutable_span())
                                    .take_front(out_size);
 
-    downsample_face_attr_step(num_quads, lvl, src, dst);
+    if (downsample_face_attr_step(num_quads, lvl, src, dst)) {
+      any_loss = true;
+    }
 
     src = dst;
     in_buffer_a = !in_buffer_a;
   }
 
   const int last_lvl = to_lvl + 1;
-  downsample_face_attr_step(num_quads, last_lvl, src, to_face_attr);
+  if (downsample_face_attr_step(num_quads, last_lvl, src, to_face_attr)) {
+    any_loss = true;
+  }
+  return any_loss;
 }
 
 template<typename T>
-static void downsample_face_attr_internal(const int from_abs,
+static bool downsample_face_attr_internal(const int from_abs,
                                           const int from_base_rel,
                                           const int from_base_faces_num,
                                           const Span<T> from_face_attr,
@@ -5295,9 +5359,8 @@ static void downsample_face_attr_internal(const int from_abs,
 
   if (from_base_rel == to_base_rel) {
     BLI_assert(from_base_faces_num == to_base_faces_num);
-    downsample_face_attr_chain(
+    return downsample_face_attr_chain(
         from_base_faces_num, delta_from, delta_to, from_face_attr, to_face_attr);
-    return;
   }
 
   const int pivot_abs = math::max(to_abs, from_base_rel);
@@ -5306,16 +5369,20 @@ static void downsample_face_attr_internal(const int from_abs,
 
   Array<T> pivot_from_buf;
   Span<T> pivot_from_span;
+  bool any_loss = false;
   if (from_abs == pivot_abs) {
     pivot_from_span = from_face_attr;
   }
   else {
     pivot_from_buf.reinitialize(from_base_faces_num * subfaces_per_face(delta_pivot_from));
-    downsample_face_attr_chain(from_base_faces_num,
-                               delta_from,
-                               delta_pivot_from,
-                               from_face_attr,
-                               pivot_from_buf.as_mutable_span());
+    if (downsample_face_attr_chain(from_base_faces_num,
+                                   delta_from,
+                                   delta_pivot_from,
+                                   from_face_attr,
+                                   pivot_from_buf.as_mutable_span()))
+    {
+      any_loss = true;
+    }
     pivot_from_span = pivot_from_buf.as_span();
   }
 
@@ -5326,7 +5393,7 @@ static void downsample_face_attr_internal(const int from_abs,
                      delta_pivot_from,
                      pivot_from_span,
                      to_face_attr);
-    return;
+    return any_loss;
   }
 
   Array<T> pivot_to_buf(to_base_faces_num * subfaces_per_face(delta_pivot_to));
@@ -5337,12 +5404,16 @@ static void downsample_face_attr_internal(const int from_abs,
                    pivot_from_span,
                    pivot_to_buf.as_mutable_span());
 
-  downsample_face_attr_chain(
-      to_base_faces_num, delta_pivot_to, delta_to, pivot_to_buf.as_span(), to_face_attr);
+  if (downsample_face_attr_chain(
+          to_base_faces_num, delta_pivot_to, delta_to, pivot_to_buf.as_span(), to_face_attr))
+  {
+    any_loss = true;
+  }
+  return any_loss;
 }
 
 template<typename T>
-static void downsample_face_attr(const Multiresolution &multires,
+static bool downsample_face_attr(const Multiresolution &multires,
                                  const Mesh &base_mesh,
                                  const int from_lvl,
                                  const Span<T> from_face_attr,
@@ -5360,19 +5431,19 @@ static void downsample_face_attr(const Multiresolution &multires,
     const int from_base_rel = math::max(0, multires.base_level(from_lvl) - shift);
     const int to_base_rel = math::max(0, multires.base_level(to_lvl) - shift);
 
-    downsample_face_attr_internal(from_lvl - shift,
-                                  from_base_rel,
-                                  root_quads_num << (2 * from_base_rel),
-                                  from_face_attr,
-                                  to_lvl - shift,
-                                  to_base_rel,
-                                  root_quads_num << (2 * to_base_rel),
-                                  to_face_attr);
-    return;
+    return downsample_face_attr_internal(from_lvl - shift,
+                                         from_base_rel,
+                                         root_quads_num << (2 * from_base_rel),
+                                         from_face_attr,
+                                         to_lvl - shift,
+                                         to_base_rel,
+                                         root_quads_num << (2 * to_base_rel),
+                                         to_face_attr);
   }
 
   Span<T> lvl1_face_attr;
   Array<T> lvl1_buffer;
+  bool any_loss = false;
 
   if (from_lvl == 1) {
     lvl1_face_attr = from_face_attr;
@@ -5382,34 +5453,50 @@ static void downsample_face_attr(const Multiresolution &multires,
     const int from_abs = from_lvl - 1;
     const int from_base_rel = multires.base_level(from_lvl) - 1;
     const int from_base_faces_num = base_mesh.corners_num << (2 * from_base_rel);
-    downsample_face_attr_internal(from_abs,
-                                  from_base_rel,
-                                  from_base_faces_num,
-                                  from_face_attr,
-                                  0,
-                                  0,
-                                  base_mesh.corners_num,
-                                  lvl1_buffer.as_mutable_span());
+    any_loss = downsample_face_attr_internal(from_abs,
+                                             from_base_rel,
+                                             from_base_faces_num,
+                                             from_face_attr,
+                                             0,
+                                             0,
+                                             base_mesh.corners_num,
+                                             lvl1_buffer.as_mutable_span());
     lvl1_face_attr = lvl1_buffer;
   }
 
   const OffsetIndices<int> base_faces = base_mesh.faces();
-  threading::parallel_for(IndexRange(base_mesh.faces_num), 2048, [&](const IndexRange range) {
-    for (const int f : range) {
-      const IndexRange face_corners = base_faces[f];
-      to_face_attr[f] = coarse_face_value_of_span(
-          lvl1_face_attr.slice(face_corners.start(), face_corners.size()));
-    }
-  });
+  const bool lvl0_loss = threading::parallel_reduce(
+      IndexRange(base_mesh.faces_num),
+      2048,
+      false,
+      [&](const IndexRange range, bool range_loss) {
+        for (const int f : range) {
+          const IndexRange face_corners = base_faces[f];
+          const Span<T> slice = lvl1_face_attr.slice(face_corners.start(), face_corners.size());
+          const T val = coarse_face_value_of_span(slice);
+          to_face_attr[f] = val;
+          if (!range_loss) {
+            for (const T elem : slice) {
+              if (elem != val) {
+                range_loss = true;
+                break;
+              }
+            }
+          }
+        }
+        return range_loss;
+      },
+      [](const bool a, const bool b) { return a || b; });
+  return any_loss || lvl0_loss;
 }
 
-void Multiresolution::downsample_face_sets(const Mesh &base_mesh,
+bool Multiresolution::downsample_face_sets(const Mesh &base_mesh,
                                            const int from_lvl,
                                            const Span<int> from_face_sets,
                                            const int to_lvl,
                                            const MutableSpan<int> to_face_sets) const
 {
-  downsample_face_attr(*this, base_mesh, from_lvl, from_face_sets, to_lvl, to_face_sets);
+  return downsample_face_attr(*this, base_mesh, from_lvl, from_face_sets, to_lvl, to_face_sets);
 }
 
 template<typename T>
@@ -5465,13 +5552,14 @@ void Multiresolution::downsample_face_sets(const int from_lvl,
       *this, from_lvl, from_face_sets, to_lvl, to_face_sets, root_quads);
 }
 
-void Multiresolution::downsample_hidden_faces(const Mesh &base_mesh,
+bool Multiresolution::downsample_hidden_faces(const Mesh &base_mesh,
                                               const int from_lvl,
                                               const Span<bool> from_hidden_faces,
                                               const int to_lvl,
                                               const MutableSpan<bool> to_hidden_faces) const
 {
-  downsample_face_attr(*this, base_mesh, from_lvl, from_hidden_faces, to_lvl, to_hidden_faces);
+  return downsample_face_attr(
+      *this, base_mesh, from_lvl, from_hidden_faces, to_lvl, to_hidden_faces);
 }
 
 void Multiresolution::downsample_hidden_faces(const int from_lvl,
