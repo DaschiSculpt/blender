@@ -78,7 +78,7 @@ class Facing : Overlay {
       ResourceHandleRange handle = manager.unique_handle_for_sculpt(ob_ref);
 
       for (SculptBatch &batch : sculpt_batches_get(ob_ref.object, SCULPT_BATCH_DEFAULT)) {
-        ps_.draw(batch.batch, handle);
+        ps_.draw_ranges(batch.batch, batch.ranges, handle);
       }
     }
     else {

@@ -134,6 +134,57 @@ void GLVertBuf::update_sub(uint start, uint len, const void *data)
   glBufferSubData(GL_ARRAY_BUFFER, start, len, data);
 }
 
+void GLVertBuf::update_sub(const void *src_data, Span<VertBufCopyRange> ranges)
+{
+#ifndef NDEBUG
+  for (const VertBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.dest_first_vertex) + range.vertex_len <= this->vertex_len,
+                   "Update destination range exceeds the vertex buffer bounds");
+  }
+#endif
+  BLI_assert_msg(vbo_id_, "GPU_vertbuf_use() not called on this buffer");
+
+  if (ranges.is_empty()) {
+    return;
+  }
+  BLI_assert(src_data != nullptr);
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_vertbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  const uchar *src_bytes = static_cast<const uchar *>(src_data);
+  if (GLContext::direct_state_access_support) {
+    for (const VertBufCopyRange &range : ranges) {
+      const size_t src_offset = size_t(range.source_first_vertex) * format.stride;
+      const size_t dst_offset = size_t(range.dest_first_vertex) * format.stride;
+      const size_t copy_size = size_t(range.vertex_len) * format.stride;
+      if (copy_size == 0) {
+        continue;
+      }
+      glNamedBufferSubData(vbo_id_, dst_offset, copy_size, src_bytes + src_offset);
+    }
+    return;
+  }
+
+  bool bound = false;
+  for (const VertBufCopyRange &range : ranges) {
+    const size_t src_offset = size_t(range.source_first_vertex) * format.stride;
+    const size_t dst_offset = size_t(range.dest_first_vertex) * format.stride;
+    const size_t copy_size = size_t(range.vertex_len) * format.stride;
+    if (copy_size == 0) {
+      continue;
+    }
+    if (!bound) {
+      glBindBuffer(GL_ARRAY_BUFFER, vbo_id_);
+      bound = true;
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, dst_offset, copy_size, src_bytes + src_offset);
+  }
+  if (bound) {
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+  }
+}
+
 void GLVertBuf::copy_sub(VertBuf &source_buf, Span<VertBufCopyRange> ranges)
 {
   GLVertBuf &src = static_cast<GLVertBuf &>(source_buf);

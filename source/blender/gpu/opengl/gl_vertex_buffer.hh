@@ -36,7 +36,9 @@ class GLVertBuf : public VertBuf {
  public:
   void bind();
 
+  using VertBuf::update_sub;
   void update_sub(uint start, uint len, const void *data) override;
+  void update_sub(const void *src_data, Span<VertBufCopyRange> ranges) override;
   void copy_sub(VertBuf &source_buf, Span<VertBufCopyRange> ranges) override;
 
   void read(void *data) const override;

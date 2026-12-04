@@ -60,6 +60,10 @@ class MTLIndexBuf : public IndexBuf {
 
   void upload_data() override;
   void update_sub(uint32_t start, uint32_t len, const void *data) override;
+  void update_sub(const void *src_data, Span<IndexBufCopyRange> ranges) override;
+  void update_sub(uint src_index_len,
+                  Span<IndexBufCopyRange> ranges,
+                  FunctionRef<void(void *dst)> write_fn) override;
 
   void copy_sub(IndexBuf &source_buf, Span<IndexBufCopyRange> ranges) override;
 

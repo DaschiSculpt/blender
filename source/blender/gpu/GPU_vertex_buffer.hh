@@ -13,6 +13,7 @@
 #include "BLI_array_utils.hh"
 #include "BLI_assert.hh"
 #include "BLI_enum_flags.hh"
+#include "BLI_function_ref.hh"
 #include "BLI_math_base_c.hh"
 #include "BLI_span.hh"
 #include "BLI_virtual_array.hh"
@@ -75,7 +76,7 @@ static inline gpu::VertBuf *GPU_vertbuf_create_with_format(const GPUVertFormat &
 
 namespace gpu {
 
-/** A source/destination vertex range for #gpu::VertBuf::copy_sub. */
+/** A source/destination vertex range for #gpu::VertBuf::copy_sub and #gpu::VertBuf::update_sub. */
 struct VertBufCopyRange {
   /** Index of the first vertex to read from the source buffer. */
   uint source_first_vertex;
@@ -233,6 +234,34 @@ class VertBuf {
   }
 
   virtual void update_sub(uint start, uint len, const void *data) = 0;
+  /**
+   * \brief Upload multiple non-overlapping vertex ranges directly from host memory #src_data.
+   *
+   * \note: asserts when a destination range exceeds the used vertex range of this buffer.
+   * \note: this vertex buffer must be uploaded to the GPU with GPU_vertbuf_use before calling.
+   *
+   * \param src_data: host memory buffer indexed by #VertBufCopyRange::source_first_vertex
+   *        (in vertices, multiplied by `this->format.stride`).
+   * \param ranges: list of ranges to upload; destination ranges must be mutually non-overlapping.
+   */
+  virtual void update_sub(const void *src_data, Span<VertBufCopyRange> ranges) = 0;
+  /**
+   * \brief Upload multiple non-overlapping vertex ranges by invoking #write_fn to populate
+   * backend-provided host staging memory directly (avoiding an extra host buffer and copy).
+   *
+   * \note: asserts when a source range exceeds #src_vertex_len or a destination range exceeds the
+   *        used vertex range of this buffer.
+   * \note: this vertex buffer must be uploaded to the GPU with GPU_vertbuf_use before calling.
+   *
+   * \param src_vertex_len: total number of vertices of staging storage required by #write_fn.
+   * \param ranges: list of ranges to upload; destination ranges must be mutually non-overlapping.
+   * \param write_fn: callback invoked synchronously with a pointer to
+   *        `src_vertex_len * format.stride` bytes of host-writable memory; may populate it in
+   *        parallel using sequential writes.
+   */
+  virtual void update_sub(uint src_vertex_len,
+                          Span<VertBufCopyRange> ranges,
+                          FunctionRef<void(void *dst)> write_fn);
   /**
    * \brief Copy from part of source vertex buffer into the vertex buffer.
    *

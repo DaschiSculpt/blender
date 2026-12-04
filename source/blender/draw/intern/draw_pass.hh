@@ -272,6 +272,11 @@ class PassBase {
    */
   void draw(Batch *batch, ResourceIDRange res_id, uint custom_id = 0);
 
+  void draw_ranges(Batch *batch,
+                   Span<uint2> ranges,
+                   ResourceIDRange res_id = {},
+                   uint custom_id = 0);
+
   /**
    * Record a procedural draw call. Geometry is **NOT** source from a gpu::Batch.
    * \note An instance or vertex count of 0 will discard the draw call. It will not be recorded.
@@ -721,6 +726,8 @@ void PassBase<T>::warm_shader_specialization(command::RecordingState &state) con
         break;
       case command::Type::DrawIndirect:
         break;
+      case command::Type::DrawMultiRanges:
+        break;
       case command::Type::Dispatch:
         break;
       case command::Type::DispatchIndirect:
@@ -784,6 +791,9 @@ template<class T> void PassBase<T>::submit(command::RecordingState &state) const
         break;
       case command::Type::DrawIndirect:
         commands_[header.index].draw_indirect.execute(state);
+        break;
+      case command::Type::DrawMultiRanges:
+        commands_[header.index].draw_multi_ranges.execute(state);
         break;
       case command::Type::Dispatch:
         commands_[header.index].dispatch.execute(state);
@@ -851,6 +861,9 @@ template<class T> std::string PassBase<T>::serialize(std::string line_prefix) co
       case Type::DrawIndirect:
         ss << line_prefix << commands_[header.index].draw_indirect.serialize() << std::endl;
         break;
+      case Type::DrawMultiRanges:
+        ss << line_prefix << commands_[header.index].draw_multi_ranges.serialize() << std::endl;
+        break;
       case Type::Dispatch:
         ss << line_prefix << commands_[header.index].dispatch.serialize() << std::endl;
         break;
@@ -913,6 +926,21 @@ template<class T>
 inline void PassBase<T>::draw(Batch *batch, ResourceIDRange res_id, uint custom_id)
 {
   this->draw(batch, -1, -1, -1, res_id, custom_id);
+}
+
+template<class T>
+inline void PassBase<T>::draw_ranges(Batch *batch,
+                                     Span<uint2> ranges,
+                                     ResourceIDRange res_id,
+                                     uint custom_id)
+{
+  if (ranges.is_empty()) {
+    return;
+  }
+  BLI_assert(batch);
+  BLI_assert(shader_);
+  draw_commands_buf_.append_draw_ranges(headers_, commands_, batch, ranges, res_id, custom_id);
+  is_empty_ = false;
 }
 
 template<class T>

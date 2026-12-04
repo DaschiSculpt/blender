@@ -53,32 +53,38 @@ struct ViewportRequest {
   uint64_t hash() const;
 };
 
+struct DrawData {
+  Batch *batch = nullptr;
+  Span<uint32_t> offsets;
+  Span<int32_t> sizes;
+};
+
 class DrawCache : public bke::pbvh::DrawCache {
  public:
   ~DrawCache() override = default;
   /**
-   * Recalculate and copy data as necessary to prepare batches for drawing triangles for a
-   * specific combination of attributes.
+   * Recalculate and copy data as necessary to prepare the shared batch and per-node index ranges
+   * for drawing triangles for a specific combination of attributes.
    * \note Calls within the drawing of a single viewport must use the same nodes_to_update mask.
    */
-  virtual Span<Batch *> ensure_tris_batches(const Object &object,
-                                            const bke::pbvh::Tree &pbvh,
-                                            const ViewportRequest &request,
-                                            const IndexMask &nodes_to_update) = 0;
+  virtual DrawData ensure_tris_batch(const Object &object,
+                                     const bke::pbvh::Tree &pbvh,
+                                     const ViewportRequest &request,
+                                     const IndexMask &nodes_to_update) = 0;
   /**
-   * Recalculate and copy data as necessary to prepare batches for drawing wireframe geometry for a
-   * specific combination of attributes.
+   * Recalculate and copy data as necessary to prepare the shared batch and per-node index ranges
+   * for drawing wireframe geometry for a specific combination of attributes.
    * \note Calls within the drawing of a single viewport must use the same nodes_to_update mask.
    */
-  virtual Span<Batch *> ensure_lines_batches(const Object &object,
-                                             const bke::pbvh::Tree &pbvh,
-                                             const ViewportRequest &request,
-                                             const IndexMask &nodes_to_update) = 0;
+  virtual DrawData ensure_lines_batch(const Object &object,
+                                      const bke::pbvh::Tree &pbvh,
+                                      const ViewportRequest &request,
+                                      const IndexMask &nodes_to_update) = 0;
 
-  virtual Span<Batch *> ensure_lines_internal_batches(const Object &object,
-                                                      const bke::pbvh::Tree &pbvh,
-                                                      const ViewportRequest &request,
-                                                      const IndexMask &nodes_to_update) = 0;
+  virtual DrawData ensure_lines_internal_batch(const Object &object,
+                                               const bke::pbvh::Tree &pbvh,
+                                               const ViewportRequest &request,
+                                               const IndexMask &nodes_to_update) = 0;
 
   /**
    * Return the material index for each node (all faces in a node should have the same material

@@ -107,6 +107,26 @@ void VertBuf::upload()
   this->upload_data();
 }
 
+void VertBuf::update_sub(uint src_vertex_len,
+                         Span<VertBufCopyRange> ranges,
+                         FunctionRef<void(void *dst)> write_fn)
+{
+#ifndef NDEBUG
+  for (const VertBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.source_first_vertex) + range.vertex_len <= src_vertex_len,
+                   "Update source range exceeds the staged vertex buffer bounds");
+  }
+#endif
+  if (ranges.is_empty() || src_vertex_len == 0) {
+    return;
+  }
+  const size_t total_bytes = size_t(src_vertex_len) * this->format.stride;
+  void *staging = MEM_new_uninitialized_aligned(total_bytes, 16, __func__);
+  write_fn(staging);
+  this->update_sub(staging, ranges);
+  MEM_delete_void(staging);
+}
+
 }  // namespace gpu
 
 /** \} */

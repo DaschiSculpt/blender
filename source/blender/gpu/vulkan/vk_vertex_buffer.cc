@@ -18,6 +18,7 @@
 #include "vk_shader.hh"
 #include "vk_shader_interface.hh"
 #include "vk_staging_buffer.hh"
+#include "vk_staging_pool.hh"
 #include "vk_state_manager.hh"
 #include "vk_vertex_buffer.hh"
 
@@ -82,7 +83,6 @@ void VKVertexBuffer::wrap_handle(uint64_t /*handle*/)
 void VKVertexBuffer::update_sub(uint start_offset, uint data_size_in_bytes, const void *data)
 {
   if (!buffer_.is_allocated()) {
-    /* Allocating huge buffers can fail, in that case we skip copying data. */
     return;
   }
   BLI_assert_msg(start_offset + data_size_in_bytes <= buffer_.size_in_bytes(),
@@ -104,6 +104,54 @@ void VKVertexBuffer::update_sub(uint start_offset, uint data_size_in_bytes, cons
     host_buffer.update_sub_immediately(0, data_size_in_bytes, data);
     staging_buffer.copy_to_device(context);
   }
+}
+
+void VKVertexBuffer::update_sub(const void *src_data, Span<VertBufCopyRange> ranges)
+{
+#ifndef NDEBUG
+  for (const VertBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.dest_first_vertex) + range.vertex_len <= this->vertex_len,
+                   "Update destination range exceeds the vertex buffer bounds");
+  }
+#endif
+  BLI_assert_msg(buffer_.is_allocated(), "GPU_vertbuf_use() not called on this buffer");
+  if (!buffer_.is_allocated() || ranges.is_empty()) {
+    return;
+  }
+  BLI_assert(src_data != nullptr);
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_vertbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  VKContext &context = *VKContext::get();
+  context.staging_pool().copy_to_buffer(
+      context, buffer_.resource(), src_data, format.stride, ranges);
+}
+
+void VKVertexBuffer::update_sub(uint src_vertex_len,
+                                Span<VertBufCopyRange> ranges,
+                                FunctionRef<void(void *dst)> write_fn)
+{
+#ifndef NDEBUG
+  for (const VertBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.source_first_vertex) + range.vertex_len <= src_vertex_len,
+                   "Update source range exceeds the staged vertex buffer bounds");
+    BLI_assert_msg(size_t(range.dest_first_vertex) + range.vertex_len <= this->vertex_len,
+                   "Update destination range exceeds the vertex buffer bounds");
+  }
+#endif
+  BLI_assert_msg(buffer_.is_allocated(), "GPU_vertbuf_use() not called on this buffer");
+  /* Allocating huge buffers can fail, in that case we skip copying data. */
+  if (!buffer_.is_allocated() || ranges.is_empty() || src_vertex_len == 0) {
+    return;
+  }
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_vertbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  VKContext &context = *VKContext::get();
+  context.staging_pool().copy_to_buffer_staged(
+      context, buffer_.resource(), src_vertex_len, format.stride, ranges, write_fn);
 }
 
 void VKVertexBuffer::copy_sub(VertBuf &source_buf, Span<VertBufCopyRange> ranges)

@@ -284,6 +284,27 @@ class Instance : public DrawEngine {
     });
   }
 
+  void draw_mesh_ranges(ObjectRef &ob_ref,
+                        Material &material,
+                        draw::Batch *batch,
+                        Span<uint2> ranges,
+                        ResourceHandleRange handle,
+                        const MaterialTexture *texture = nullptr,
+                        bool show_missing_texture = false)
+  {
+    resources_.material_buf.append(material);
+    int material_index = resources_.material_buf.size() - 1;
+
+    if (show_missing_texture && (!texture || !texture->gpu.texture)) {
+      texture = &resources_.missing_texture;
+    }
+
+    this->draw_to_mesh_pass(ob_ref, material.is_transparent(), [&](MeshPass &mesh_pass) {
+      mesh_pass.get_subpass(eGeometryType::MESH, texture)
+          .draw_ranges(batch, ranges, handle, material_index);
+    });
+  }
+
   void mesh_sync(Manager &manager,
                  ObjectRef &ob_ref,
                  ResourceHandleRange handle,
@@ -366,6 +387,10 @@ class Instance : public DrawEngine {
       features = SCULPT_BATCH_UV;
     }
 
+    if (scene_state_.show_paint_bvh_debug) {
+      features |= SCULPT_BATCH_PER_NODE;
+    }
+
     if (object_state.use_per_material_batches) {
       for (SculptBatch &batch : sculpt_batches_get(ob_ref.object, features)) {
         Material mat = this->get_material(ob_ref, object_state.color_type, batch.material_slot);
@@ -378,8 +403,13 @@ class Instance : public DrawEngine {
           texture = MaterialTexture(manager, ob_ref.object, batch.material_slot);
         }
 
-        this->draw_mesh(
-            ob_ref, mat, batch.batch, handle, &texture, object_state.show_missing_texture);
+        this->draw_mesh_ranges(ob_ref,
+                               mat,
+                               batch.batch,
+                               batch.ranges,
+                               handle,
+                               &texture,
+                               object_state.show_missing_texture);
       }
     }
     else {
@@ -389,7 +419,8 @@ class Instance : public DrawEngine {
           mat.base_color = batch.debug_color();
         }
 
-        this->draw_mesh(ob_ref, mat, batch.batch, handle, &object_state.image_paint_override);
+        this->draw_mesh_ranges(
+            ob_ref, mat, batch.batch, batch.ranges, handle, &object_state.image_paint_override);
       }
     }
   }

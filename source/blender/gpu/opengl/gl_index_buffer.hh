@@ -48,7 +48,9 @@ class GLIndexBuf : public IndexBuf {
 
   void upload_data() override;
 
+  using IndexBuf::update_sub;
   void update_sub(uint start, uint len, const void *data) override;
+  void update_sub(const void *src_data, Span<IndexBufCopyRange> ranges) override;
 
   void copy_sub(IndexBuf &source_buf, Span<IndexBufCopyRange> ranges) override;
 

@@ -248,19 +248,31 @@ void DrawMulti::execute(RecordingState &state) const
 
       GPU_batch_set_shader(batch, state.shader, state.specialization_constants_get());
 
+      const uint draw_count = std::max(1u, group.range_count);
       constexpr intptr_t stride = sizeof(DrawCommand);
-      /* We have 2 indirect command reserved per draw group. */
-      intptr_t offset = stride * group_index * 2;
+      const intptr_t offset = stride * group.cmd_offset;
 
       /* Draw negatively scaled geometry first. */
       if (group.len - group.front_facing_len > 0) {
         state.front_facing_set(true);
-        GPU_batch_draw_indirect(batch, indirect_buf, offset);
+        if (draw_count == 1) {
+          GPU_batch_draw_indirect(batch, indirect_buf, offset);
+        }
+        else {
+          GPU_batch_multi_draw_indirect(batch, indirect_buf, int(draw_count), offset, stride);
+        }
       }
 
       if (group.front_facing_len > 0) {
         state.front_facing_set(false);
-        GPU_batch_draw_indirect(batch, indirect_buf, offset + stride);
+        const intptr_t front_offset = offset + stride * draw_count;
+        if (draw_count == 1) {
+          GPU_batch_draw_indirect(batch, indirect_buf, front_offset);
+        }
+        else {
+          GPU_batch_multi_draw_indirect(
+              batch, indirect_buf, int(draw_count), front_offset, stride);
+        }
       }
     }
 
@@ -274,6 +286,29 @@ void DrawIndirect::execute(RecordingState &state) const
 
   gpu::Batch *gpu_batch = batch->gpu_batch();
   GPU_batch_draw_indirect(gpu_batch, *indirect_buf, 0);
+}
+
+void DrawMultiRanges::execute(RecordingState &state) const
+{
+  const DrawCommandBuf::RangeDraw &draw = command_buf->range_draws_[draw_index];
+  state.front_facing_set(draw.res_id.has_inverted_handedness());
+
+  if (draw.res_id.raw > 0) {
+    state.instance_offset += 1;
+  }
+
+  gpu::Batch *gpu_batch = batch->gpu_batch();
+  GPU_batch_set_shader(gpu_batch, state.shader, state.specialization_constants_get());
+
+  constexpr intptr_t stride = sizeof(DrawCommand);
+  const intptr_t offset = stride * draw.cmd_offset;
+  if (draw.range_count == 1u) {
+    GPU_batch_draw_indirect(gpu_batch, command_buf->indirect_cmd_buf_, offset);
+  }
+  else {
+    GPU_batch_multi_draw_indirect(
+        gpu_batch, command_buf->indirect_cmd_buf_, int(draw.range_count), offset, stride);
+  }
 }
 
 void Dispatch::execute(RecordingState &state) const
@@ -666,6 +701,13 @@ std::string DrawIndirect::serialize() const
   return std::string(".draw_indirect()");
 }
 
+std::string DrawMultiRanges::serialize() const
+{
+  const DrawCommandBuf::RangeDraw &draw = command_buf->range_draws_[draw_index];
+  return std::string(".draw_ranges(ranges=") + std::to_string(draw.range_count) +
+         ", res_id=" + std::to_string(draw.res_id.index()) + ")";
+}
+
 std::string Dispatch::serialize() const
 {
   int3 sz = is_reference ? *size_ref : size;
@@ -741,16 +783,59 @@ std::string TextureCopy::serialize() const
 
 void DrawCommandBuf::finalize_commands(Vector<Header, 0> &headers,
                                        Vector<Undetermined, 0> &commands,
-                                       SubPassVector &sub_passes,
-                                       uint &resource_id_count,
-                                       ResourceIdBuf &resource_id_buf)
+                                       SubPassVector &sub_passes)
 {
   for (const Header &header : headers) {
     if (header.type == Type::SubPass) {
       /** WARNING: Recursive. */
       auto &sub = sub_passes[int64_t(header.index)];
-      finalize_commands(
-          sub.headers_, sub.commands_, sub_passes, resource_id_count, resource_id_buf);
+      finalize_commands(sub.headers_, sub.commands_, sub_passes);
+      continue;
+    }
+
+    if (header.type == Type::DrawMultiRanges) {
+      DrawMultiRanges &cmd = commands[header.index].draw_multi_ranges;
+      RangeDraw &draw = range_draws_[cmd.draw_index];
+
+      int batch_vert_len, batch_vert_first, batch_base_index, batch_inst_len;
+      GPU_batch_draw_parameter_get(cmd.batch->gpu_batch(),
+                                   &batch_vert_len,
+                                   &batch_vert_first,
+                                   &batch_base_index,
+                                   &batch_inst_len);
+      BLI_assert(batch_inst_len == 1);
+      UNUSED_VARS_NDEBUG(batch_inst_len);
+
+      uint instance_first = 0;
+      if (draw.res_id.raw > 0) {
+        instance_first = resource_id_count_++;
+        resource_id_buf_.get_or_resize(instance_first) = draw.res_id.index();
+      }
+
+      const bool indexed_draw = batch_base_index != -1;
+      draw.cmd_offset = indirect_cmd_count_;
+      indirect_cmd_count_ += draw.range_count;
+      indirect_cmd_buf_.get_or_resize(indirect_cmd_count_ - 1);
+
+      for (uint r = 0; r < draw.range_count; r++) {
+        const uint2 range = ranges_[draw.range_offset + r];
+        DrawCommand indirect_cmd = {};
+        if (indexed_draw) {
+          indirect_cmd.indexed.vertex_len = range.y;
+          indirect_cmd.indexed.instance_len = 1;
+          indirect_cmd.indexed.vertex_first = uint(batch_vert_first) + range.x;
+          indirect_cmd.indexed.base_index = uint(batch_base_index);
+          indirect_cmd.indexed.instance_first = instance_first;
+        }
+        else {
+          indirect_cmd.array.vertex_len = range.y;
+          indirect_cmd.array.instance_len = 1;
+          indirect_cmd.array.vertex_first = uint(batch_vert_first) + range.x;
+          indirect_cmd.array.instance_first = instance_first;
+        }
+        indirect_cmd_buf_[draw.cmd_offset + r] = indirect_cmd;
+      }
+      continue;
     }
 
     if (header.type != Type::Draw) {
@@ -781,15 +866,15 @@ void DrawCommandBuf::finalize_commands(Vector<Header, 0> &headers,
      * together. */
     if (cmd.res_id.raw > 0) {
       /* Save correct offset to start of resource_id buffer region for this draw. */
-      uint instance_first = resource_id_count;
-      resource_id_count += cmd.instance_len;
+      uint instance_first = resource_id_count_;
+      resource_id_count_ += cmd.instance_len;
       /* Ensure the buffer is big enough. */
-      resource_id_buf.get_or_resize(resource_id_count - 1);
+      resource_id_buf_.get_or_resize(resource_id_count_ - 1);
 
       /* Copy the resource id for all instances. */
       uint index = cmd.res_id.index();
       for (int i = instance_first; i < (instance_first + cmd.instance_len); i++) {
-        resource_id_buf[i] = index;
+        resource_id_buf_[i] = index;
       }
     }
   }
@@ -803,8 +888,13 @@ void DrawCommandBuf::generate_commands(Vector<Header, 0> &headers,
    * This is referenced for draw-calls with no handle. */
   resource_id_buf_.get_or_resize(0) = 0;
   resource_id_count_ = 1;
-  finalize_commands(headers, commands, sub_passes, resource_id_count_, resource_id_buf_);
+  indirect_cmd_count_ = 0;
+  finalize_commands(headers, commands, sub_passes);
   resource_id_buf_.push_update();
+  if (indirect_cmd_count_ > 0) {
+    indirect_cmd_buf_.push_update();
+    GPU_storagebuf_sync_as_indirect_buffer(indirect_cmd_buf_);
+  }
 }
 
 void DrawCommandBuf::bind(RecordingState & /*state*/)
@@ -822,10 +912,13 @@ void DrawMultiBuf::generate_commands(Vector<Header, 0> & /*headers*/,
   GPU_debug_group_begin("DrawMultiBuf.bind");
 
   resource_id_count_ = 0u;
+  command_count_ = 0u;
   for (DrawGroup &group : MutableSpan<DrawGroup>(group_buf_.data(), group_count_)) {
     /* Compute prefix sum of all instance of previous group. */
     group.start = resource_id_count_;
     resource_id_count_ += group.len;
+    group.cmd_offset = command_count_;
+    command_count_ += std::max(1u, group.range_count) * 2u;
 
     int batch_vert_len, batch_vert_first, batch_base_index, batch_inst_len;
     /* Now that GPUBatches are guaranteed to be finished, extract their parameters. */
@@ -864,10 +957,14 @@ void DrawMultiBuf::generate_commands(Vector<Header, 0> & /*headers*/,
 
   group_buf_.push_update();
   prototype_buf_.push_update();
+  if (range_count_ > 0) {
+    range_buf_.push_update();
+  }
   /* Allocate enough for the expansion pass. */
   resource_id_buf_.get_or_resize(resource_id_count_ * view_len * (use_custom_ids ? 2 : 1));
-  /* Two commands per group (inverted and non-inverted scale). */
-  command_buf_.get_or_resize(group_count_ * 2);
+  if (command_count_ > 0) {
+    command_buf_.get_or_resize(command_count_ - 1);
+  }
 
   if (prototype_count_ > 0) {
     gpu::Shader *shader = DRW_shader_draw_command_generate_get();
@@ -881,6 +978,7 @@ void DrawMultiBuf::generate_commands(Vector<Header, 0> & /*headers*/,
     GPU_storagebuf_bind(visibility_buf, GPU_shader_get_ssbo_binding(shader, "visibility_buf"));
     GPU_storagebuf_bind(prototype_buf_, GPU_shader_get_ssbo_binding(shader, "prototype_buf"));
     GPU_storagebuf_bind(command_buf_, GPU_shader_get_ssbo_binding(shader, "command_buf"));
+    GPU_storagebuf_bind(range_buf_, GPU_shader_get_ssbo_binding(shader, "range_buf"));
     GPU_storagebuf_bind(resource_id_buf_, DRW_RESOURCE_ID_SLOT);
     GPU_compute_dispatch(shader, divide_ceil_u(prototype_count_, DRW_COMMAND_GROUP_SIZE), 1, 1);
     /* TODO(@fclem): Investigate moving the barrier in the bind function. */

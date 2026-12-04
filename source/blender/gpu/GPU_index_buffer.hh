@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "BLI_function_ref.hh"
 #include "BLI_span.hh"
 
 #include "GPU_primitive.hh"
@@ -33,7 +34,8 @@ inline size_t to_bytesize(GPUIndexBufType type)
   return (type == GPU_INDEX_U32) ? sizeof(uint32_t) : sizeof(uint16_t);
 }
 
-/** A source/destination index range for #gpu::IndexBuf::copy_sub. */
+/** A source/destination index range for #gpu::IndexBuf::copy_sub and #gpu::IndexBuf::update_sub.
+ */
 struct IndexBufCopyRange {
   /** Index of the first index to read from the source buffer. */
   uint source_first_index;
@@ -127,6 +129,12 @@ class IndexBuf {
   virtual void read(uint32_t *data) const = 0;
 
   virtual void update_sub(uint start, uint len, const void *data) = 0;
+
+  virtual void update_sub(const void *src_data, Span<IndexBufCopyRange> ranges) = 0;
+
+  virtual void update_sub(uint src_index_len,
+                          Span<IndexBufCopyRange> ranges,
+                          FunctionRef<void(void *dst)> write_fn);
 
   /**
    * \brief Copy part of source index buffer into this index buffer.

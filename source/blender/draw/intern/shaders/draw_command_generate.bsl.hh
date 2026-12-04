@@ -25,6 +25,7 @@ struct GenerateCommand {
   [[storage(1, read)]] uint (&visibility_buf)[];
   [[storage(2, read)]] DrawPrototype (&prototype_buf)[];
   [[storage(3, write)]] DrawCommand (&command_buf)[];
+  [[storage(4, read)]] uint2 (&range_buf)[];
   [[storage(DRW_RESOURCE_ID_SLOT, write)]] uint (&resource_id_buf)[];
 
   [[push_constant]] int prototype_len;
@@ -32,6 +33,35 @@ struct GenerateCommand {
   [[push_constant]] int view_shift;
   [[push_constant]] int view_len;
   [[push_constant]] bool use_custom_ids;
+
+  void write_single_draw(uint dst_index,
+                         bool indexed_draw,
+                         uint vertex_len,
+                         uint vertex_first,
+                         uint base_index,
+                         uint instance_len,
+                         uint instance_first)
+  {
+    DrawCommand cmd;
+    if (indexed_draw) {
+      DrawCommandIndexed cmd_indexed;
+      cmd_indexed.vertex_len = vertex_len;
+      cmd_indexed.instance_len = instance_len;
+      cmd_indexed.vertex_first = vertex_first;
+      cmd_indexed.base_index = base_index;
+      cmd_indexed.instance_first = instance_first;
+      cmd.indexed = cmd_indexed;
+    }
+    else {
+      DrawCommandArray cmd_array;
+      cmd_array.vertex_len = vertex_len;
+      cmd_array.instance_len = instance_len;
+      cmd_array.vertex_first = vertex_first;
+      cmd_array.instance_first = instance_first;
+      cmd.array = cmd_array;
+    }
+    command_buf[dst_index] = cmd;
+  }
 
   /* This is only called by the last thread executed over the group's prototype draws. */
   void write_draw_call(DrawGroup group, uint group_id)
@@ -44,46 +74,52 @@ struct GenerateCommand {
     const uint front_facing_start = (group.start + (group.len - group.front_facing_len)) *
                                     uint(view_len);
 
-    /* Back-facing command. */
-    DrawCommand cmd;
-    if (indexed_draw) {
-      DrawCommandIndexed cmd_indexed;
-      cmd_indexed.vertex_len = uint(group.vertex_len);
-      cmd_indexed.instance_len = back_facing_len;
-      cmd_indexed.vertex_first = uint(group.vertex_first);
-      cmd_indexed.base_index = uint(group.base_index);
-      cmd_indexed.instance_first = back_facing_start;
-      cmd.indexed = cmd_indexed;
+    if (group.range_count == 0u) {
+      /* Back-facing command. */
+      write_single_draw(group.cmd_offset + 0u,
+                        indexed_draw,
+                        uint(group.vertex_len),
+                        uint(group.vertex_first),
+                        uint(group.base_index),
+                        back_facing_len,
+                        back_facing_start);
+      /* Front-facing command. */
+      write_single_draw(group.cmd_offset + 1u,
+                        indexed_draw,
+                        uint(group.vertex_len),
+                        uint(group.vertex_first),
+                        uint(group.base_index),
+                        front_facing_len,
+                        front_facing_start);
     }
     else {
-      DrawCommandArray cmd_array;
-      cmd_array.vertex_len = uint(group.vertex_len);
-      cmd_array.instance_len = back_facing_len;
-      cmd_array.vertex_first = uint(group.vertex_first);
-      cmd_array.instance_first = back_facing_start;
-      cmd.array = cmd_array;
+      const uint count = group.range_count;
+      const uint base = group.range_offset;
+      const bool has_back = (group.len - group.front_facing_len) > 0u;
+      const bool has_front = group.front_facing_len > 0u;
+      for (uint r = 0u; r < count; r++) {
+        uint2 range = range_buf[base + r];
+        const uint vertex_first = uint(group.vertex_first) + range.x;
+        if (has_back) {
+          write_single_draw(group.cmd_offset + r,
+                            indexed_draw,
+                            range.y,
+                            vertex_first,
+                            uint(group.base_index),
+                            back_facing_len,
+                            back_facing_start);
+        }
+        if (has_front) {
+          write_single_draw(group.cmd_offset + count + r,
+                            indexed_draw,
+                            range.y,
+                            vertex_first,
+                            uint(group.base_index),
+                            front_facing_len,
+                            front_facing_start);
+        }
+      }
     }
-    command_buf[group_id * 2 + 0] = cmd;
-
-    /* Front-facing command. */
-    if (indexed_draw) {
-      DrawCommandIndexed cmd_indexed;
-      cmd_indexed.vertex_len = uint(group.vertex_len);
-      cmd_indexed.instance_len = front_facing_len;
-      cmd_indexed.vertex_first = uint(group.vertex_first);
-      cmd_indexed.base_index = uint(group.base_index);
-      cmd_indexed.instance_first = front_facing_start;
-      cmd.indexed = cmd_indexed;
-    }
-    else {
-      DrawCommandArray cmd_array;
-      cmd_array.vertex_len = uint(group.vertex_len);
-      cmd_array.instance_len = front_facing_len;
-      cmd_array.vertex_first = uint(group.vertex_first);
-      cmd_array.instance_first = front_facing_start;
-      cmd.array = cmd_array;
-    }
-    command_buf[group_id * 2 + 1] = cmd;
 
     /* Reset the counters for a next command gen dispatch. Avoids re-sending the whole data just
      * for this purpose. Only the last thread will execute this so it is thread-safe. */

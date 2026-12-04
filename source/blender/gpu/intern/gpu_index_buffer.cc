@@ -235,6 +235,26 @@ void IndexBuf::init_subrange(IndexBuf *elem_src, uint start, uint length)
   index_type_ = elem_src->index_type_;
 }
 
+void IndexBuf::update_sub(uint src_index_len,
+                          Span<IndexBufCopyRange> ranges,
+                          FunctionRef<void(void *dst)> write_fn)
+{
+#ifndef NDEBUG
+  for (const IndexBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.source_first_index) + range.index_len <= src_index_len,
+                   "Update source range exceeds the staged index buffer bounds");
+  }
+#endif
+  if (ranges.is_empty() || src_index_len == 0) {
+    return;
+  }
+  const size_t total_bytes = size_t(src_index_len) * to_bytesize(this->index_type_);
+  void *staging = MEM_new_uninitialized_aligned(total_bytes, 16, __func__);
+  write_fn(staging);
+  this->update_sub(staging, ranges);
+  MEM_delete_void(staging);
+}
+
 void IndexBuf::squeeze_indices_short(uint min_idx,
                                      uint max_idx,
                                      GPUPrimType prim_type,

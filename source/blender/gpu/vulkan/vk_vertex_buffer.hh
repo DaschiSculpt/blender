@@ -30,6 +30,10 @@ class VKVertexBuffer : public VertBuf {
   void wrap_handle(uint64_t handle) override;
 
   void update_sub(uint start_offset, uint data_size_in_bytes, const void *data) override;
+  void update_sub(const void *src_data, Span<VertBufCopyRange> ranges) override;
+  void update_sub(uint src_vertex_len,
+                  Span<VertBufCopyRange> ranges,
+                  FunctionRef<void(void *dst)> write_fn) override;
   void copy_sub(VertBuf &source_buf, Span<VertBufCopyRange> ranges) override;
 
   void read(void *data) const override;

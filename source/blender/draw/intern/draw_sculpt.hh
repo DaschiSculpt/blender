@@ -23,6 +23,7 @@ struct Batch;
 
 struct SculptBatch {
   Batch *batch;
+  Vector<uint2> ranges;
   int material_slot;
   int debug_index;
   float3 debug_color();
@@ -36,6 +37,7 @@ enum SculptBatchFeature {
   SCULPT_BATCH_VERTEX_COLOR = 1 << 3,
   SCULPT_BATCH_UV = 1 << 4,
   SCULPT_BATCH_WIREFRAME_INTERNAL = 1 << 5,
+  SCULPT_BATCH_PER_NODE = 1 << 6,
 };
 ENUM_OPERATORS(SculptBatchFeature);
 

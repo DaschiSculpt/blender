@@ -32,6 +32,9 @@ bool gpu_vertbuf_validate_non_overlapping_copy_ranges(VertBuf &dst_buf,
                                                       VertBuf &src_buf,
                                                       Span<VertBufCopyRange> ranges);
 
+bool gpu_vertbuf_validate_non_overlapping_update_ranges(VertBuf &dst_buf,
+                                                        Span<VertBufCopyRange> ranges);
+
 /**
  * Check that the ranges of one or more batched #gpu::IndexBuf::copy_sub operations produce a
  * defined copy. The destination ranges must never overlap each other; the source ranges only
@@ -45,5 +48,8 @@ bool gpu_vertbuf_validate_non_overlapping_copy_ranges(VertBuf &dst_buf,
 bool gpu_indexbuf_validate_non_overlapping_copy_ranges(IndexBuf &dst_buf,
                                                        IndexBuf &src_buf,
                                                        Span<IndexBufCopyRange> ranges);
+
+bool gpu_indexbuf_validate_non_overlapping_update_ranges(IndexBuf &dst_buf,
+                                                         Span<IndexBufCopyRange> ranges);
 
 }  // namespace blender::gpu

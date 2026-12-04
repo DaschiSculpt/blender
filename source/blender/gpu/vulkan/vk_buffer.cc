@@ -252,11 +252,20 @@ VkDeviceMemory VKBuffer::export_memory_get(size_t &memory_size)
   return info.deviceMemory;
 }
 
-void VKBuffer::flush_mapped_memory()
+void VKBuffer::flush_mapped_memory() const
 {
+  flush_mapped_memory(0, size_in_bytes_);
+}
+
+void VKBuffer::flush_mapped_memory(size_t offset, size_t size) const
+{
+  BLI_assert(offset + size <= size_in_bytes_);
+  if (size == 0) {
+    return;
+  }
   const VKDevice &device = VKBackend::get().device;
   VmaAllocator allocator = device.mem_allocator_get();
-  vmaFlushAllocation(allocator, allocation_, 0, size_in_bytes_);
+  vmaFlushAllocation(allocator, allocation_, offset, size);
 }
 
 void VKBuffer::invalidate_mapped_memory() const

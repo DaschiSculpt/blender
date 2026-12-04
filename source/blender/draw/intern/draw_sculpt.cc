@@ -6,6 +6,9 @@
  * \ingroup draw
  */
 
+#include <algorithm>
+#include <limits>
+
 #include "draw_sculpt.hh"
 
 #include "DNA_mesh_types.h"
@@ -51,9 +54,35 @@ float3 SculptBatch::debug_color()
   return colors[debug_index % 9];
 }
 
+static void coalesce_index_ranges(Vector<uint2> &ranges, const bool is_sorted)
+{
+  if (ranges.size() <= 1) {
+    return;
+  }
+  if (!is_sorted) {
+    std::ranges::sort(ranges, [](const uint2 a, const uint2 b) { return a.x < b.x; });
+  }
+  int write = 0;
+  for (const int read : ranges.index_range()) {
+    const uint2 curr = ranges[read];
+    if (write > 0) {
+      uint2 &prev = ranges[write - 1];
+      if (uint64_t(prev.x) + prev.y == curr.x &&
+          uint64_t(prev.y) + curr.y <= std::numeric_limits<uint32_t>::max())
+      {
+        prev.y += curr.y;
+        continue;
+      }
+    }
+    ranges[write++] = curr;
+  }
+  ranges.resize(write);
+}
+
 static Vector<SculptBatch> sculpt_batches_get_ex(const Object *ob,
                                                  const bool use_wire,
                                                  const bool use_wire_internal,
+                                                 const bool per_node,
                                                  const Span<pbvh::AttributeRequest> attrs)
 {
   /* pbvh::Tree should always exist for non-empty meshes, created by depsgraph eval. */
@@ -127,41 +156,98 @@ static Vector<SculptBatch> sculpt_batches_get_ex(const Object *ob,
   const IndexMask nodes_to_update = update_only_visible ? visible_nodes :
                                                           bke::pbvh::all_leaf_nodes(*pbvh, memory);
 
-  Span<Batch *> batches;
+  pbvh::DrawData gpu_data;
   if (use_wire) {
-    batches = draw_data.ensure_lines_batches(*ob, *pbvh, {{}, fast_mode}, nodes_to_update);
+    gpu_data = draw_data.ensure_lines_batch(*ob, *pbvh, {{}, fast_mode}, nodes_to_update);
   }
   else if (use_wire_internal) {
-    batches = draw_data.ensure_lines_internal_batches(
-        *ob, *pbvh, {{}, fast_mode}, nodes_to_update);
+    gpu_data = draw_data.ensure_lines_internal_batch(*ob, *pbvh, {{}, fast_mode}, nodes_to_update);
   }
   else {
-    batches = draw_data.ensure_tris_batches(*ob, *pbvh, {attrs, fast_mode}, nodes_to_update);
+    gpu_data = draw_data.ensure_tris_batch(*ob, *pbvh, {attrs, fast_mode}, nodes_to_update);
+  }
+
+  if (gpu_data.batch == nullptr || gpu_data.batch->gpu_batch()->elem_() == nullptr ||
+      visible_nodes.is_empty())
+  {
+    return {};
   }
 
   const Span<int> material_indices = draw_data.ensure_material_indices(*ob, *pbvh);
-
   const int max_material = std::max(0, BKE_object_material_count_eval(ob) - 1);
-  Vector<SculptBatch> result_batches;
-  result_batches.reserve(visible_nodes.size());
-  visible_nodes.foreach_index([&](const int i, const int pos) {
-    /* Skip nodes without any visible geometry, for example when all faces are hidden but some
-     * vertices are not. */
-    /* Also empty when the requested wireframe variant doesn't apply (e.g. internal edges of a
-     * non-multires mesh). */
-    if (batches.is_empty() || batches[i] == nullptr || batches[i]->gpu_batch()->elem_() == nullptr)
-    {
+
+  if (per_node) {
+    Vector<SculptBatch> result_batches;
+    result_batches.reserve(visible_nodes.size());
+    visible_nodes.foreach_index([&](const int i, const int pos) {
+      if (i >= gpu_data.sizes.size() || gpu_data.sizes[i] <= 0) {
+        return;
+      }
+      SculptBatch batch = {};
+      batch.batch = gpu_data.batch;
+      batch.ranges.append(uint2(gpu_data.offsets[i], uint32_t(gpu_data.sizes[i])));
+      batch.material_slot = material_indices.is_empty() ?
+                                0 :
+                                std::clamp(material_indices[i], 0, max_material);
+      batch.debug_index = pos;
+      result_batches.append(std::move(batch));
+    });
+    return result_batches;
+  }
+
+  if (material_indices.is_empty() || max_material == 0) {
+    Vector<uint2> ranges;
+    ranges.reserve(visible_nodes.size());
+    bool is_sorted = true;
+    uint32_t prev_offset = 0;
+    visible_nodes.foreach_index([&](const int i) {
+      if (i >= gpu_data.sizes.size() || gpu_data.sizes[i] <= 0) {
+        return;
+      }
+      const uint32_t offset = gpu_data.offsets[i];
+      if (!ranges.is_empty() && offset < prev_offset) {
+        is_sorted = false;
+      }
+      prev_offset = offset;
+      ranges.append(uint2(offset, uint32_t(gpu_data.sizes[i])));
+    });
+    if (ranges.is_empty()) {
+      return {};
+    }
+    coalesce_index_ranges(ranges, is_sorted);
+    Vector<SculptBatch> result_batches;
+    result_batches.append(SculptBatch{gpu_data.batch, std::move(ranges), 0, 0});
+    return result_batches;
+  }
+
+  const int mat_slots_num = max_material + 1;
+  Array<Vector<uint2>> per_mat_ranges(mat_slots_num);
+  Array<bool> per_mat_sorted(mat_slots_num, true);
+  Array<uint32_t> per_mat_prev_offset(mat_slots_num, 0);
+
+  visible_nodes.foreach_index([&](const int i) {
+    if (i >= gpu_data.sizes.size() || gpu_data.sizes[i] <= 0) {
       return;
     }
-    SculptBatch batch = {};
-    batch.batch = batches[i];
-    batch.material_slot = material_indices.is_empty() ?
-                              0 :
-                              std::clamp(material_indices[i], 0, max_material);
-    batch.debug_index = pos;
-    result_batches.append(batch);
+    const int slot = std::clamp(material_indices[i], 0, max_material);
+    Vector<uint2> &ranges = per_mat_ranges[slot];
+    const uint32_t offset = gpu_data.offsets[i];
+    if (!ranges.is_empty() && offset < per_mat_prev_offset[slot]) {
+      per_mat_sorted[slot] = false;
+    }
+    per_mat_prev_offset[slot] = offset;
+    ranges.append(uint2(offset, uint32_t(gpu_data.sizes[i])));
   });
 
+  Vector<SculptBatch> result_batches;
+  for (const int slot : IndexRange(mat_slots_num)) {
+    Vector<uint2> &ranges = per_mat_ranges[slot];
+    if (ranges.is_empty()) {
+      continue;
+    }
+    coalesce_index_ranges(ranges, per_mat_sorted[slot]);
+    result_batches.append(SculptBatch{gpu_data.batch, std::move(ranges), slot, slot});
+  }
   return result_batches;
 }
 
@@ -195,6 +281,7 @@ Vector<SculptBatch> sculpt_batches_get(const Object *ob, SculptBatchFeature feat
   return sculpt_batches_get_ex(ob,
                                bool(features & SCULPT_BATCH_WIREFRAME),
                                bool(features & SCULPT_BATCH_WIREFRAME_INTERNAL),
+                               bool(features & SCULPT_BATCH_PER_NODE),
                                attrs);
 }
 
@@ -221,7 +308,7 @@ Vector<SculptBatch> sculpt_batches_per_material_get(const Object *ob,
     attrs.append(pbvh::GenericRequest(name));
   }
 
-  return sculpt_batches_get_ex(ob, false, false, attrs);
+  return sculpt_batches_get_ex(ob, false, false, false, attrs);
 }
 
 }  // namespace blender::draw

@@ -116,6 +116,7 @@ enum class Type : uint8_t {
   DispatchIndirect,
   Draw,
   DrawIndirect,
+  DrawMultiRanges,
   FramebufferBind,
   PushConstant,
   SpecializeConstant,
@@ -435,6 +436,15 @@ struct DrawIndirect {
   std::string serialize() const;
 };
 
+struct DrawMultiRanges {
+  Batch *batch;
+  DrawCommandBuf *command_buf;
+  uint32_t draw_index;
+
+  void execute(RecordingState &state) const;
+  std::string serialize() const;
+};
+
 struct Dispatch {
   bool is_reference;
   union {
@@ -530,6 +540,7 @@ union Undetermined {
   Draw draw;
   DrawMulti draw_multi;
   DrawIndirect draw_indirect;
+  DrawMultiRanges draw_multi_ranges;
   Dispatch dispatch;
   DispatchIndirect dispatch_indirect;
   Barrier barrier;
@@ -558,9 +569,18 @@ BLI_STATIC_ASSERT(sizeof(Undetermined) <= 24, "One of the command type is too la
 
 class DrawCommandBuf {
   friend Manager;
+  friend DrawMultiRanges;
 
  private:
+  struct RangeDraw {
+    ResourceID res_id;
+    uint32_t range_offset;
+    uint32_t range_count;
+    uint32_t cmd_offset;
+  };
+
   using ResourceIdBuf = StorageArrayBuffer<uint, 128, false>;
+  using IndirectCommandBuf = StorageArrayBuffer<DrawCommand, 16, false>;
   using SubPassVector = detail::SubPassVector<detail::PassBase<DrawCommandBuf>, 16>;
 
   /** Array of resource id. One per instance. Generated on GPU and send to GPU. */
@@ -568,10 +588,19 @@ class DrawCommandBuf {
   /** Used items in the resource_id_buf_. Not it's allocated length. */
   uint resource_id_count_ = 0;
 
+  IndirectCommandBuf indirect_cmd_buf_ = {"DrawCommandBufIndirect"};
+  Vector<uint2> ranges_;
+  Vector<RangeDraw> range_draws_;
+  uint indirect_cmd_count_ = 0;
+
  public:
   void clear()
   {
     resource_id_buf_.trim_to_next_power_of_2(resource_id_count_);
+    indirect_cmd_buf_.trim_to_next_power_of_2(indirect_cmd_count_);
+    ranges_.clear();
+    range_draws_.clear();
+    indirect_cmd_count_ = 0;
   };
 
   void append_draw(Vector<Header, 0> &headers,
@@ -605,6 +634,34 @@ class DrawCommandBuf {
     }
   }
 
+  void append_draw_ranges(Vector<Header, 0> &headers,
+                          Vector<Undetermined, 0> &commands,
+                          Batch *batch,
+                          Span<uint2> ranges,
+                          ResourceIDRange id_range,
+                          uint custom_id)
+  {
+    BLI_assert(batch != nullptr);
+    BLI_assert_msg(custom_id == 0, "Custom ID is not supported in PassSimple");
+    UNUSED_VARS_NDEBUG(custom_id);
+
+    if (ranges.is_empty()) {
+      return;
+    }
+
+    const uint32_t range_offset = uint32_t(ranges_.size());
+    const uint32_t range_count = uint32_t(ranges.size());
+    ranges_.extend(ranges);
+
+    for (auto res_id : id_range.id_range()) {
+      const uint32_t draw_index = uint32_t(
+          range_draws_.append_and_get_index({ResourceID(res_id), range_offset, range_count, 0}));
+      int64_t index = commands.append_and_get_index({});
+      headers.append({Type::DrawMultiRanges, uint(index)});
+      commands[index].draw_multi_ranges = {batch, this, draw_index};
+    }
+  }
+
   void generate_commands(Vector<Header, 0> &headers,
                          Vector<Undetermined, 0> &commands,
                          SubPassVector &sub_passes);
@@ -612,11 +669,9 @@ class DrawCommandBuf {
   void bind(RecordingState &state);
 
  private:
-  static void finalize_commands(Vector<Header, 0> &headers,
-                                Vector<Undetermined, 0> &commands,
-                                SubPassVector &sub_passes,
-                                uint &resource_id_count,
-                                ResourceIdBuf &resource_id_buf);
+  void finalize_commands(Vector<Header, 0> &headers,
+                         Vector<Undetermined, 0> &commands,
+                         SubPassVector &sub_passes);
 };
 
 /** \} */
@@ -658,6 +713,7 @@ class DrawMultiBuf {
   using DrawPrototypeBuf = StorageArrayBuffer<DrawPrototype, 16>;
   using DrawCommandBuf = StorageArrayBuffer<DrawCommand, 16, true>;
   using ResourceIdBuf = StorageArrayBuffer<uint, 128, true>;
+  using DrawRangeBuf = StorageArrayBuffer<uint2, 16>;
 
   using DrawGroupKey = std::pair<uint, Batch *>;
   using DrawGroupMap = Map<DrawGroupKey, uint>;
@@ -672,6 +728,8 @@ class DrawMultiBuf {
   DrawCommandBuf command_buf_ = {"DrawCommandBuf"};
   /** Array of resource id. One per instance. Lives on GPU. */
   ResourceIdBuf resource_id_buf_ = {"ResourceIdBuf"};
+  /** Per-range (vertex_first, vertex_len) entries for multi-range indirect draws. */
+  DrawRangeBuf range_buf_ = {"DrawRangeBuf"};
   /** Give unique ID to each header so we can use that as hash key. */
   uint header_id_counter_ = 0;
   /** Number of groups inside group_buf_. */
@@ -680,18 +738,22 @@ class DrawMultiBuf {
   uint prototype_count_ = 0;
   /** Used items in the resource_id_buf_. Not it's allocated length. */
   uint resource_id_count_ = 0;
+  uint range_count_ = 0;
+  uint command_count_ = 0;
 
  public:
   void clear()
   {
     group_buf_.trim_to_next_power_of_2(group_count_);
-    /* Two commands per group (inverted and non-inverted scale). */
-    command_buf_.trim_to_next_power_of_2(group_count_ * 2);
+    command_buf_.trim_to_next_power_of_2(command_count_);
     prototype_buf_.trim_to_next_power_of_2(prototype_count_);
     resource_id_buf_.trim_to_next_power_of_2(resource_id_count_);
+    range_buf_.trim_to_next_power_of_2(range_count_);
     header_id_counter_ = 0;
     group_count_ = 0;
     prototype_count_ = 0;
+    range_count_ = 0;
+    command_count_ = 0;
     group_ids_.clear();
   }
 
@@ -744,12 +806,15 @@ class DrawMultiBuf {
         group.front_facing_len = inverted ? 0 : instance_len;
         group.front_facing_counter = 0;
         group.back_facing_counter = 0;
+        group.range_offset = 0;
+        group.range_count = 0;
+        group.cmd_offset = 0;
         group.desc.vertex_len = vertex_len;
         group.desc.vertex_first = vertex_first;
         group.desc.batch = batch;
         group.desc.expand_prim_type = expanded_prim_type;
         group.desc.expand_prim_len = expanded_prim_len;
-        BLI_assert_msg(expanded_prim_len < (1 << 3),
+        BLI_assert_msg(expanded_prim_len < (1 << 4),
                        "Not enough bits to store primitive expansion");
         /* Custom group are not to be registered in the group_ids_. */
         if (!custom_group) {
@@ -775,6 +840,70 @@ class DrawMultiBuf {
         BLI_assert(group.desc.expand_prim_type == expanded_prim_type);
         BLI_assert(group.desc.expand_prim_len == expanded_prim_len);
       }
+    }
+  }
+
+  void append_draw_ranges(Vector<Header, 0> &headers,
+                          Vector<Undetermined, 0> &commands,
+                          Batch *batch,
+                          Span<uint2> ranges,
+                          ResourceIDRange id_range,
+                          uint custom_id)
+  {
+    BLI_assert(batch != nullptr);
+    if (ranges.is_empty()) {
+      return;
+    }
+
+    if (headers.is_empty() || headers.last().type != Type::DrawMulti) {
+      uint index = commands.append_and_get_index({});
+      headers.append({Type::DrawMulti, index});
+      commands[index].draw_multi = {batch, this, uint(-1), header_id_counter_++};
+    }
+
+    DrawMulti &cmd = commands.last().draw_multi;
+
+    const uint range_offset = range_count_;
+    const uint range_len = uint(ranges.size());
+    range_count_ += range_len;
+    range_buf_.get_or_resize(range_count_ - 1);
+    memcpy(range_buf_.data() + range_offset, ranges.data(), sizeof(uint2) * range_len);
+
+    const bool inverted = id_range.has_inverted_handedness();
+
+    uint new_group_id = uint(-1);
+    for (auto res_id : id_range.id_range()) {
+      DrawPrototype &draw = prototype_buf_.get_or_resize(prototype_count_++);
+      draw.res_id = uint32_t(res_id);
+      draw.custom_id = custom_id;
+      draw.instance_len = 1;
+
+      if (new_group_id == uint(-1)) {
+        new_group_id = group_count_++;
+        DrawGroup &group = group_buf_.get_or_resize(new_group_id);
+        group.next = cmd.group_first;
+        group.len = 1;
+        group.front_facing_len = inverted ? 0 : 1;
+        group.front_facing_counter = 0;
+        group.back_facing_counter = 0;
+        group.range_offset = range_offset;
+        group.range_count = range_len;
+        group.cmd_offset = 0;
+        group.desc.vertex_len = 0;
+        group.desc.vertex_first = uint32_t(-1);
+        group.desc.batch = batch;
+        group.desc.expand_prim_type = GPU_PRIM_NONE;
+        group.desc.expand_prim_len = 0;
+        (inverted ? group.back_facing_counter : group.front_facing_counter)++;
+        cmd.group_first = new_group_id;
+      }
+      else {
+        DrawGroup &group = group_buf_[new_group_id];
+        group.len += 1;
+        group.front_facing_len += inverted ? 0 : 1;
+        (inverted ? group.back_facing_counter : group.front_facing_counter)++;
+      }
+      draw.group_id = new_group_id;
     }
   }
 

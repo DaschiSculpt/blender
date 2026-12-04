@@ -59,21 +59,23 @@ struct [[host_shared]] DrawGroup {
   uint front_facing_counter;
   uint back_facing_counter;
 
+  uint range_offset;
+  uint range_count;
+  uint cmd_offset;
+  uint _pad0;
+
   /* CPU specific region of the struct. Should be kept constant after recording.
    * Can be used by GPU but needs to be initialized by GPU before usage. */
 #ifndef GPU_SHADER
   struct {
     /* Specific range of vertex to draw from the #Batch. */
     uint32_t vertex_first;
-    /* Ugly packing to support expanded draws without inflating the struct.
-     * Makes vertex range restricted to smaller range for expanded draw. */
-    uint32_t expand_prim_type : 4;
-    uint32_t expand_prim_len : 3;
-    uint32_t vertex_len : 25;
-
+    uint32_t vertex_len;
     /** Needed to create the correct draw call. */
     Batch *batch;
-    uint64_t _cpu_pad0;
+    uint32_t expand_prim_type : 4;
+    uint32_t expand_prim_len : 4;
+    uint32_t _cpu_pad0;
   } desc;
 #else
   uint _cpu_reserved_1;

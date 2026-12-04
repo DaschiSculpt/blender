@@ -138,7 +138,7 @@ class Prepass {
     ResourceHandleRange handle = manager.unique_handle_for_sculpt(ob_ref);
 
     for (SculptBatch &batch : sculpt_batches_get(ob_ref.object, SCULPT_BATCH_DEFAULT)) {
-      mesh_ps_->draw(batch.batch, handle);
+      mesh_ps_->draw_ranges(batch.batch, batch.ranges, handle);
     }
   }
 

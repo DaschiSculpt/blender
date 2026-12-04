@@ -55,6 +55,7 @@ VKContext::~VKContext()
     GPU_texture_free(surface_texture_);
     surface_texture_ = nullptr;
   }
+  staging_pool_.free();
   free_resources();
   delete imm;
   imm = nullptr;
@@ -179,6 +180,7 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
   VKDevice &device = VKBackend::get().device;
   push_constants_pool.ensure_uploaded();
   push_constants_pool.discard();
+  staging_pool_.prepare_submit();
   descriptor_set_get().upload_descriptor_sets();
   TimelineValue timeline = device.render_graph_submit(
       &render_graph_.value().get(),
@@ -192,6 +194,10 @@ TimelineValue VKContext::flush_render_graph(RenderGraphFlushFlags flags,
       signal_fence);
   render_graph_.reset();
   streaming_buffers_.clear();
+  const bool submitted = bool(flags & (RenderGraphFlushFlags::SUBMIT |
+                                       RenderGraphFlushFlags::WAIT_FOR_SUBMISSION |
+                                       RenderGraphFlushFlags::WAIT_FOR_COMPLETION));
+  staging_pool_.on_flush(timeline, submitted);
   if (bool(flags & RenderGraphFlushFlags::RENEW_RENDER_GRAPH)) {
     render_graph_ = std::reference_wrapper<render_graph::VKRenderGraph>(
         *device.render_graph_new());

@@ -42,22 +42,25 @@ struct Interval {
 bool validate_intervals(Span<Interval> src_intervals,
                         Span<Interval> dst_intervals,
                         bool same_buffer,
-                        const char *function_name)
+                        const char *function_name,
+                        const char *operation_name)
 {
+  BLI_assert(!same_buffer || src_intervals.size() == dst_intervals.size());
   const auto intervals_overlap = [](const Interval &a, const Interval &b) {
     return std::max(a.lo, b.lo) < std::min(a.hi, b.hi);
   };
-  const int range_len = src_intervals.size();
+  const int range_len = dst_intervals.size();
   for (const int i : IndexRange(range_len)) {
     for (const int j : IndexRange::from_begin_end(i + 1, range_len)) {
       if (intervals_overlap(dst_intervals[i], dst_intervals[j])) {
         CLOG_ERROR(&LOG,
                    "%s: ranges %d and %d overlap in the %s buffer (caller must split the "
-                   "copy_sub batches)",
+                   "%s batches)",
                    function_name,
                    i,
                    j,
-                   "destination");
+                   "destination",
+                   operation_name);
         return false;
       }
     }
@@ -68,11 +71,12 @@ bool validate_intervals(Span<Interval> src_intervals,
         if (intervals_overlap(src_intervals[i], src_intervals[j])) {
           CLOG_ERROR(&LOG,
                      "%s: ranges %d and %d overlap in the %s buffer (caller must split the "
-                     "copy_sub batches)",
+                     "%s batches)",
                      function_name,
                      i,
                      j,
-                     "source");
+                     "source",
+                     operation_name);
           return false;
         }
       }
@@ -82,11 +86,12 @@ bool validate_intervals(Span<Interval> src_intervals,
         if (intervals_overlap(src_intervals[i], dst_intervals[j])) {
           CLOG_ERROR(&LOG,
                      "%s: ranges %d and %d overlap in the %s buffer (caller must split the "
-                     "copy_sub batches)",
+                     "%s batches)",
                      function_name,
                      i,
                      j,
-                     "source/destination");
+                     "source/destination",
+                     operation_name);
           return false;
         }
       }
@@ -117,7 +122,26 @@ bool gpu_vertbuf_validate_non_overlapping_copy_ranges(VertBuf &dst_buf,
   return validate_intervals(src_intervals,
                             dst_intervals,
                             &src_buf == &dst_buf,
-                            "gpu_vertbuf_validate_non_overlapping_copy_ranges");
+                            "gpu_vertbuf_validate_non_overlapping_copy_ranges",
+                            "copy_sub");
+}
+
+bool gpu_vertbuf_validate_non_overlapping_update_ranges(VertBuf &dst_buf,
+                                                        Span<VertBufCopyRange> ranges)
+{
+  const size_t stride = dst_buf.format.stride;
+  Vector<Interval> dst_intervals;
+  dst_intervals.reserve(ranges.size());
+  for (const VertBufCopyRange &range : ranges) {
+    const uint64_t dst_lo = uint64_t(range.dest_first_vertex) * stride;
+    const uint64_t size = uint64_t(range.vertex_len) * stride;
+    dst_intervals.append({dst_lo, dst_lo + size});
+  }
+  return validate_intervals({},
+                            dst_intervals,
+                            false,
+                            "gpu_vertbuf_validate_non_overlapping_update_ranges",
+                            "update_sub");
 }
 
 bool gpu_indexbuf_validate_non_overlapping_copy_ranges(IndexBuf &dst_buf,
@@ -140,7 +164,26 @@ bool gpu_indexbuf_validate_non_overlapping_copy_ranges(IndexBuf &dst_buf,
   return validate_intervals(src_intervals,
                             dst_intervals,
                             &src_buf == &dst_buf,
-                            "gpu_indexbuf_validate_non_overlapping_copy_ranges");
+                            "gpu_indexbuf_validate_non_overlapping_copy_ranges",
+                            "copy_sub");
+}
+
+bool gpu_indexbuf_validate_non_overlapping_update_ranges(IndexBuf &dst_buf,
+                                                         Span<IndexBufCopyRange> ranges)
+{
+  const size_t stride = to_bytesize(dst_buf.index_type());
+  Vector<Interval> dst_intervals;
+  dst_intervals.reserve(ranges.size());
+  for (const IndexBufCopyRange &range : ranges) {
+    const uint64_t dst_lo = uint64_t(range.dest_first_index) * stride;
+    const uint64_t size = uint64_t(range.index_len) * stride;
+    dst_intervals.append({dst_lo, dst_lo + size});
+  }
+  return validate_intervals({},
+                            dst_intervals,
+                            false,
+                            "gpu_indexbuf_validate_non_overlapping_update_ranges",
+                            "update_sub");
 }
 
 }  // namespace blender::gpu

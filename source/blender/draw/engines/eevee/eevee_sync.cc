@@ -51,6 +51,16 @@ static inline void geometry_call(PassMain::Sub *sub_pass,
   }
 }
 
+static inline void geometry_ranges_call(PassMain::Sub *sub_pass,
+                                        draw::Batch *geom,
+                                        Span<uint2> ranges,
+                                        ResourceHandleRange resource_handle)
+{
+  if (sub_pass != nullptr) {
+    sub_pass->draw_ranges(geom, ranges, resource_handle);
+  }
+}
+
 static inline void geometry_volume_call(PassMain::Sub *pass,
                                         GPUMaterial *gpumat,
                                         Scene *scene,
@@ -63,6 +73,23 @@ static inline void geometry_volume_call(PassMain::Sub *pass,
     PassMain::Sub *object_pass = volume_sub_pass(*pass, scene, ob, gpumat);
     if (object_pass != nullptr) {
       object_pass->draw(geom, {ResourceID(res_handle)});
+    }
+  }
+}
+
+static inline void geometry_volume_ranges_call(PassMain::Sub *pass,
+                                               GPUMaterial *gpumat,
+                                               Scene *scene,
+                                               Object *ob,
+                                               draw::Batch *geom,
+                                               Span<uint2> ranges,
+                                               ResourceHandle res_handle)
+{
+  BLI_assert(ob->type != OB_VOLUME);
+  if (pass != nullptr) {
+    PassMain::Sub *object_pass = volume_sub_pass(*pass, scene, ob, gpumat);
+    if (object_pass != nullptr) {
+      object_pass->draw_ranges(geom, ranges, {ResourceID(res_handle)});
     }
   }
 }
@@ -307,12 +334,13 @@ bool SyncModule::sync_sculpt(const ObjectRef &ob_ref)
 
     if (material.has_volume) {
       sync_volume_passes(ob_handle, material, [&](const MaterialPass &pass, int instance) {
-        geometry_volume_call(pass.sub_pass,
-                             pass.gpumat,
-                             inst_.scene,
-                             ob_handle.object,
-                             geom,
-                             ob_handle.res_handle.sub_handle(instance));
+        geometry_volume_ranges_call(pass.sub_pass,
+                                    pass.gpumat,
+                                    inst_.scene,
+                                    ob_handle.object,
+                                    geom,
+                                    batch.ranges,
+                                    ob_handle.res_handle.sub_handle(instance));
       });
 
       /* Do not render surface if we are rendering a volume object
@@ -323,11 +351,12 @@ bool SyncModule::sync_sculpt(const ObjectRef &ob_ref)
     }
 
     sync_common_passes(material, [&](const MaterialPass &pass) {
-      geometry_call(pass.sub_pass, geom, ob_handle.res_handle);
+      geometry_ranges_call(pass.sub_pass, geom, batch.ranges, ob_handle.res_handle);
     });
 
     sync_alpha_blended_passes(ob_handle, material, [&](const MaterialPass &pass, int instance) {
-      geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance));
+      geometry_ranges_call(
+          pass.sub_pass, geom, batch.ranges, ob_handle.res_handle.sub_handle(instance));
     });
   }
 

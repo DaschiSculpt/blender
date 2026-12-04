@@ -96,12 +96,66 @@ bool GLIndexBuf::is_active() const
 
 void GLIndexBuf::upload_data()
 {
+  glBindVertexArray(0);
   bind();
 }
 
 void GLIndexBuf::update_sub(uint start, uint len, const void *data)
 {
   glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, start, len, data);
+}
+
+void GLIndexBuf::update_sub(const void *src_data, Span<IndexBufCopyRange> ranges)
+{
+  BLI_assert(!is_subrange_);
+#ifndef NDEBUG
+  for (const IndexBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.dest_first_index) + range.index_len <= this->index_len_,
+                   "Update destination range exceeds the index buffer bounds");
+  }
+#endif
+  BLI_assert_msg(ibo_id_, "GPU_indexbuf_use() not called on this buffer");
+
+  if (ranges.is_empty()) {
+    return;
+  }
+  BLI_assert(src_data != nullptr);
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_indexbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  const size_t stride = to_bytesize(index_type_);
+  const uchar *src_bytes = static_cast<const uchar *>(src_data);
+  if (GLContext::direct_state_access_support) {
+    for (const IndexBufCopyRange &range : ranges) {
+      const size_t src_offset = size_t(range.source_first_index) * stride;
+      const size_t dst_offset = size_t(range.dest_first_index) * stride;
+      const size_t copy_size = size_t(range.index_len) * stride;
+      if (copy_size == 0) {
+        continue;
+      }
+      glNamedBufferSubData(ibo_id_, dst_offset, copy_size, src_bytes + src_offset);
+    }
+    return;
+  }
+
+  bool bound = false;
+  for (const IndexBufCopyRange &range : ranges) {
+    const size_t src_offset = size_t(range.source_first_index) * stride;
+    const size_t dst_offset = size_t(range.dest_first_index) * stride;
+    const size_t copy_size = size_t(range.index_len) * stride;
+    if (copy_size == 0) {
+      continue;
+    }
+    if (!bound) {
+      glBindBuffer(GL_COPY_WRITE_BUFFER, ibo_id_);
+      bound = true;
+    }
+    glBufferSubData(GL_COPY_WRITE_BUFFER, dst_offset, copy_size, src_bytes + src_offset);
+  }
+  if (bound) {
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+  }
 }
 
 void GLIndexBuf::copy_sub(IndexBuf &source_buf, Span<IndexBufCopyRange> ranges)

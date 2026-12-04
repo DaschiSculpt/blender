@@ -189,10 +189,13 @@ class Prepass : Overlay {
 
       if (res.is_selection()) {
         /* Conservative shader needs expanded draw-call. */
-        mesh_ps_->draw_expand(batch.batch, GPU_PRIM_TRIS, 1, 1, handle, select_id.get());
+        for (const uint2 range : batch.ranges) {
+          mesh_ps_->draw_expand(
+              batch.batch, GPU_PRIM_TRIS, 1, 1, range.y, range.x, handle, select_id.get());
+        }
       }
       else {
-        mesh_ps_->draw(batch.batch, handle, select_id.get());
+        mesh_ps_->draw_ranges(batch.batch, batch.ranges, handle, select_id.get());
       }
     }
   }

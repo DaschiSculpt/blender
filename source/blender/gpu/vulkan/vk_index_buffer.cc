@@ -15,6 +15,7 @@
 #include "vk_shader.hh"
 #include "vk_shader_interface.hh"
 #include "vk_staging_buffer.hh"
+#include "vk_staging_pool.hh"
 #include "vk_state_manager.hh"
 
 #include "CLG_log.h"
@@ -106,7 +107,6 @@ void VKIndexBuffer::read(uint32_t *data) const
 void VKIndexBuffer::update_sub(uint start, uint len, const void *data)
 {
   if (!buffer_.is_allocated()) {
-    /* Allocating huge buffers can fail, in that case we skip copying data. */
     return;
   }
   BLI_assert_msg(start + len <= buffer_.size_in_bytes(), "Out of bound write to index buffer");
@@ -126,6 +126,56 @@ void VKIndexBuffer::update_sub(uint start, uint len, const void *data)
     host_buffer.update_sub_immediately(0, len, data);
     staging_buffer.copy_to_device(context);
   }
+}
+
+void VKIndexBuffer::update_sub(const void *src_data, Span<IndexBufCopyRange> ranges)
+{
+  BLI_assert(!is_subrange_);
+#ifndef NDEBUG
+  for (const IndexBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.dest_first_index) + range.index_len <= this->index_len_,
+                   "Update destination range exceeds the index buffer bounds");
+  }
+#endif
+  BLI_assert_msg(buffer_.is_allocated(), "GPU_indexbuf_use() not called on this buffer");
+  if (!buffer_.is_allocated() || ranges.is_empty()) {
+    return;
+  }
+  BLI_assert(src_data != nullptr);
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_indexbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  VKContext &context = *VKContext::get();
+  context.staging_pool().copy_to_buffer(
+      context, buffer_.resource(), src_data, to_bytesize(index_type_), ranges);
+}
+
+void VKIndexBuffer::update_sub(uint src_index_len,
+                               Span<IndexBufCopyRange> ranges,
+                               FunctionRef<void(void *dst)> write_fn)
+{
+  BLI_assert(!is_subrange_);
+#ifndef NDEBUG
+  for (const IndexBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.source_first_index) + range.index_len <= src_index_len,
+                   "Update source range exceeds the staged index buffer bounds");
+    BLI_assert_msg(size_t(range.dest_first_index) + range.index_len <= this->index_len_,
+                   "Update destination range exceeds the index buffer bounds");
+  }
+#endif
+  BLI_assert_msg(buffer_.is_allocated(), "GPU_indexbuf_use() not called on this buffer");
+  /* Allocating huge buffers can fail, in that case we skip copying data. */
+  if (!buffer_.is_allocated() || ranges.is_empty() || src_index_len == 0) {
+    return;
+  }
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_indexbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  VKContext &context = *VKContext::get();
+  context.staging_pool().copy_to_buffer_staged(
+      context, buffer_.resource(), src_index_len, to_bytesize(index_type_), ranges, write_fn);
 }
 
 void VKIndexBuffer::copy_sub(IndexBuf &source_buf, Span<IndexBufCopyRange> ranges)

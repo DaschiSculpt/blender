@@ -20,6 +20,7 @@
 #include "vk_debug.hh"
 #include "vk_descriptor_pools.hh"
 #include "vk_resource_pool.hh"
+#include "vk_staging_pool.hh"
 #include "vk_streaming_buffer.hh"
 
 namespace blender::gpu {
@@ -49,6 +50,7 @@ class VKContext : public Context, NonCopyable {
   GHOST_IContext *ghost_context_;
 
   Vector<std::unique_ptr<VKStreamingBuffer>> streaming_buffers_;
+  VKStagingPool staging_pool_;
 
   /* Reusable data. Stored inside context to limit reallocations. */
   render_graph::VKResourceAccessInfo access_info_ = {};
@@ -166,6 +168,11 @@ class VKContext : public Context, NonCopyable {
 
   std::unique_ptr<VKStreamingBuffer> &get_or_create_streaming_buffer(
       VKBuffer &buffer, VkDeviceSize min_offset_alignment);
+
+  VKStagingPool &staging_pool()
+  {
+    return staging_pool_;
+  }
 
  private:
   void swap_buffer_draw_handler(const GHOST_VulkanSwapChainData &data, bool wait_for_submission);

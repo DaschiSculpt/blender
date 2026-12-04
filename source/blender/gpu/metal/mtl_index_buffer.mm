@@ -215,6 +215,202 @@ void MTLIndexBuf::update_sub(uint32_t start, uint32_t len, const void *data)
   this->flag_can_optimize(false);
 }
 
+void MTLIndexBuf::update_sub(const void *src_data, Span<IndexBufCopyRange> ranges)
+{
+  BLI_assert(!is_subrange_);
+#ifndef NDEBUG
+  for (const IndexBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.dest_first_index) + range.index_len <= this->index_len_,
+                   "Update destination range exceeds the index buffer bounds");
+  }
+#endif
+  BLI_assert_msg(ibo_ != nullptr, "GPU_indexbuf_use() not called on this buffer");
+
+  if (ibo_ == nullptr || ranges.is_empty()) {
+    return;
+  }
+  BLI_assert(src_data != nullptr);
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_indexbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  const size_t stride = to_bytesize(index_type_);
+  size_t total_bytes = 0;
+  for (const IndexBufCopyRange &range : ranges) {
+    total_bytes += size_t(range.index_len) * stride;
+  }
+  if (total_bytes == 0) {
+    return;
+  }
+
+  MTLContext *ctx = MTLContext::get();
+  BLI_assert(ctx);
+
+  id<MTLBlitCommandEncoder> enc = ctx->main_command_buffer.ensure_begin_blit_encoder();
+
+  constexpr size_t SCRATCH_BUFFER_THRESHOLD = 4 * 1024 * 1024;
+  gpu::MTLBuffer *pooled_staging = nullptr;
+  id<MTLBuffer> staging_mtl_buf = nil;
+  uint64_t staging_base_offset = 0;
+  uchar *staging_dst = nullptr;
+
+  if (total_bytes <= SCRATCH_BUFFER_THRESHOLD) {
+    MTLTemporaryBuffer scratch_allocation =
+        ctx->get_scratch_buffer_manager().scratch_buffer_allocate_range_aligned(total_bytes, 256);
+    staging_mtl_buf = scratch_allocation.metal_buffer;
+    staging_base_offset = scratch_allocation.buffer_offset;
+    staging_dst = static_cast<uchar *>(scratch_allocation.data);
+  }
+  else {
+    pooled_staging = MTLContext::get_global_memory_manager()->allocate(total_bytes, true);
+    BLI_assert(pooled_staging != nullptr);
+    staging_mtl_buf = pooled_staging->get_metal_buffer();
+    BLI_assert(staging_mtl_buf != nil);
+    staging_base_offset = 0;
+    staging_dst = static_cast<uchar *>(pooled_staging->get_host_ptr());
+  }
+
+  const uchar *src_bytes = static_cast<const uchar *>(src_data);
+  size_t staging_cursor = 0;
+  for (const IndexBufCopyRange &range : ranges) {
+    const size_t copy_size = size_t(range.index_len) * stride;
+    if (copy_size == 0) {
+      continue;
+    }
+    const size_t src_offset = size_t(range.source_first_index) * stride;
+    memcpy(staging_dst + staging_cursor, src_bytes + src_offset, copy_size);
+    staging_cursor += copy_size;
+  }
+  if (pooled_staging != nullptr) {
+    pooled_staging->flush_range(0, total_bytes);
+  }
+  else if ([staging_mtl_buf storageMode] == MTLStorageModeManaged) {
+    [staging_mtl_buf didModifyRange:NSMakeRange(staging_base_offset, total_bytes)];
+  }
+
+  id<MTLBuffer> dst_buf = ibo_->get_metal_buffer();
+  BLI_assert(dst_buf != nil);
+
+  staging_cursor = 0;
+  for (const IndexBufCopyRange &range : ranges) {
+    const size_t copy_size = size_t(range.index_len) * stride;
+    if (copy_size == 0) {
+      continue;
+    }
+    const size_t dst_offset = size_t(range.dest_first_index) * stride;
+    BLI_assert(dst_offset + copy_size <= ibo_->get_size());
+    [enc copyFromBuffer:staging_mtl_buf
+             sourceOffset:staging_base_offset + staging_cursor
+                 toBuffer:dst_buf
+        destinationOffset:dst_offset
+                     size:copy_size];
+    staging_cursor += copy_size;
+  }
+
+  if (dst_buf.storageMode == MTLStorageModeManaged) {
+    [enc synchronizeResource:dst_buf];
+  }
+  if (pooled_staging != nullptr) {
+    pooled_staging->free();
+  }
+
+  this->free_optimized_buffer();
+  this->flag_can_optimize(false);
+}
+
+void MTLIndexBuf::update_sub(uint src_index_len,
+                             Span<IndexBufCopyRange> ranges,
+                             FunctionRef<void(void *dst)> write_fn)
+{
+  BLI_assert(!is_subrange_);
+#ifndef NDEBUG
+  for (const IndexBufCopyRange &range : ranges) {
+    BLI_assert_msg(size_t(range.source_first_index) + range.index_len <= src_index_len,
+                   "Update source range exceeds the staged index buffer bounds");
+    BLI_assert_msg(size_t(range.dest_first_index) + range.index_len <= this->index_len_,
+                   "Update destination range exceeds the index buffer bounds");
+  }
+#endif
+  BLI_assert_msg(ibo_ != nullptr, "GPU_indexbuf_use() not called on this buffer");
+
+  if (ibo_ == nullptr || ranges.is_empty() || src_index_len == 0) {
+    return;
+  }
+  if (G.debug & G_DEBUG_GPU) {
+    gpu_indexbuf_validate_non_overlapping_update_ranges(*this, ranges);
+  }
+
+  const size_t stride = to_bytesize(index_type_);
+  const size_t total_bytes = size_t(src_index_len) * stride;
+  if (total_bytes == 0) {
+    return;
+  }
+
+  MTLContext *ctx = MTLContext::get();
+  BLI_assert(ctx);
+
+  id<MTLBlitCommandEncoder> enc = ctx->main_command_buffer.ensure_begin_blit_encoder();
+
+  constexpr size_t SCRATCH_BUFFER_THRESHOLD = 4 * 1024 * 1024;
+  gpu::MTLBuffer *pooled_staging = nullptr;
+  id<MTLBuffer> staging_mtl_buf = nil;
+  uint64_t staging_base_offset = 0;
+  uchar *staging_dst = nullptr;
+
+  if (total_bytes <= SCRATCH_BUFFER_THRESHOLD) {
+    MTLTemporaryBuffer scratch_allocation =
+        ctx->get_scratch_buffer_manager().scratch_buffer_allocate_range_aligned(total_bytes, 256);
+    staging_mtl_buf = scratch_allocation.metal_buffer;
+    staging_base_offset = scratch_allocation.buffer_offset;
+    staging_dst = static_cast<uchar *>(scratch_allocation.data);
+  }
+  else {
+    pooled_staging = MTLContext::get_global_memory_manager()->allocate(total_bytes, true);
+    BLI_assert(pooled_staging != nullptr);
+    staging_mtl_buf = pooled_staging->get_metal_buffer();
+    BLI_assert(staging_mtl_buf != nil);
+    staging_base_offset = 0;
+    staging_dst = static_cast<uchar *>(pooled_staging->get_host_ptr());
+  }
+
+  write_fn(staging_dst);
+
+  if (pooled_staging != nullptr) {
+    pooled_staging->flush_range(0, total_bytes);
+  }
+  else if ([staging_mtl_buf storageMode] == MTLStorageModeManaged) {
+    [staging_mtl_buf didModifyRange:NSMakeRange(staging_base_offset, total_bytes)];
+  }
+
+  id<MTLBuffer> dst_buf = ibo_->get_metal_buffer();
+  BLI_assert(dst_buf != nil);
+
+  for (const IndexBufCopyRange &range : ranges) {
+    const size_t copy_size = size_t(range.index_len) * stride;
+    if (copy_size == 0) {
+      continue;
+    }
+    const size_t src_offset = size_t(range.source_first_index) * stride;
+    const size_t dst_offset = size_t(range.dest_first_index) * stride;
+    BLI_assert(dst_offset + copy_size <= ibo_->get_size());
+    [enc copyFromBuffer:staging_mtl_buf
+             sourceOffset:staging_base_offset + src_offset
+                 toBuffer:dst_buf
+        destinationOffset:dst_offset
+                     size:copy_size];
+  }
+
+  if (dst_buf.storageMode == MTLStorageModeManaged) {
+    [enc synchronizeResource:dst_buf];
+  }
+  if (pooled_staging != nullptr) {
+    pooled_staging->free();
+  }
+
+  this->free_optimized_buffer();
+  this->flag_can_optimize(false);
+}
+
 void MTLIndexBuf::copy_sub(IndexBuf &source_buf, Span<IndexBufCopyRange> ranges)
 {
   MTLIndexBuf &src = static_cast<MTLIndexBuf &>(source_buf);

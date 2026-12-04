@@ -43,6 +43,8 @@ class Sculpts : Overlay {
   bool show_curves_cage_ = false;
   bool show_face_set_ = false;
   bool show_mask_ = false;
+  float face_set_opacity_ = 0.0f;
+  float mask_opacity_ = 0.0f;
 
  public:
   void begin_sync(Resources &res, const State &state) final
@@ -64,8 +66,8 @@ class Sculpts : Overlay {
     }
 
     float curve_cage_opacity = show_curves_cage_ ? state.overlay.sculpt_curves_cage_opacity : 0.0f;
-    float face_set_opacity = show_face_set_ ? state.overlay.sculpt_mode_face_sets_opacity : 0.0f;
-    float mask_opacity = show_mask_ ? state.overlay.sculpt_mode_mask_opacity : 0.0f;
+    face_set_opacity_ = show_face_set_ ? state.overlay.sculpt_mode_face_sets_opacity : 0.0f;
+    mask_opacity_ = show_mask_ ? state.overlay.sculpt_mode_mask_opacity : 0.0f;
 
     {
       sculpt_mask_.init();
@@ -76,8 +78,6 @@ class Sculpts : Overlay {
         sub.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_LESS_EQUAL | DRW_STATE_BLEND_MUL,
                       state.clipping_plane_count);
         sub.shader_set(res.shaders->sculpt_mesh.get());
-        sub.push_constant("mask_opacity", mask_opacity);
-        sub.push_constant("face_sets_opacity", face_set_opacity);
         mesh_ps_ = &sub;
       }
       {
@@ -85,7 +85,7 @@ class Sculpts : Overlay {
         sub.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_LESS_EQUAL | DRW_STATE_BLEND_ALPHA,
                       state.clipping_plane_count);
         sub.shader_set(res.shaders->sculpt_curves.get());
-        sub.push_constant("selection_opacity", mask_opacity);
+        sub.push_constant("selection_opacity", mask_opacity_);
         curves_ps_ = &sub;
       }
     }
@@ -185,53 +185,56 @@ class Sculpts : Overlay {
       return;
     }
 
+    bool has_face_set = false;
+    bool has_mask = false;
     switch (pbvh->type()) {
       case bke::pbvh::Type::Mesh: {
         const Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(*object_orig);
-        if (!mesh.attributes().contains(".sculpt_face_set") &&
-            !mesh.attributes().contains(".sculpt_mask"))
-        {
-          return;
-        }
+        has_face_set = mesh.attributes().contains(".sculpt_face_set");
+        has_mask = mesh.attributes().contains(".sculpt_mask");
         break;
       }
       case bke::pbvh::Type::Multires: {
         const Mesh &base_mesh = *id_cast<const Mesh *>(object_orig->data);
-        if (base_mesh.multires->masks().is_empty() && base_mesh.multires->face_sets().is_empty()) {
-          return;
-        }
+        has_face_set = !base_mesh.multires->face_sets().is_empty();
+        has_mask = !base_mesh.multires->masks().is_empty();
         break;
       }
       case bke::pbvh::Type::Grids: {
         const SubdivCCG &subdiv_ccg = *sculpt_session->subdiv_ccg;
         const Mesh &base_mesh = DRW_object_get_data_for_drawing<Mesh>(*object_orig);
-        if (subdiv_ccg.masks.is_empty() && !base_mesh.attributes().contains(".sculpt_face_set")) {
-          return;
-        }
+        has_face_set = base_mesh.attributes().contains(".sculpt_face_set");
+        has_mask = !subdiv_ccg.masks.is_empty();
         break;
       }
       case bke::pbvh::Type::BMesh: {
         const BMesh &bm = *sculpt_session->bm;
-        if (!CustomData_has_layer_named(&bm.pdata, CD_PROP_FLOAT, ".sculpt_face_set") &&
-            !CustomData_has_layer_named(&bm.vdata, CD_PROP_FLOAT, ".sculpt_mask"))
-        {
-          return;
-        }
+        has_face_set = CustomData_has_layer_named(&bm.pdata, CD_PROP_INT32, ".sculpt_face_set");
+        has_mask = CustomData_has_layer_named(&bm.vdata, CD_PROP_FLOAT, ".sculpt_mask");
         break;
       }
     }
+
+    const bool draw_face_set = show_face_set_ && has_face_set;
+    const bool draw_mask = show_mask_ && has_mask;
+    if (!draw_face_set && !draw_mask) {
+      return;
+    }
+
+    mesh_ps_->push_constant("mask_opacity", draw_mask ? mask_opacity_ : 0.0f);
+    mesh_ps_->push_constant("face_sets_opacity", draw_face_set ? face_set_opacity_ : 0.0f);
 
     const bool use_pbvh = BKE_sculptsession_use_pbvh_draw(ob_ref.object, state.rv3d);
     if (use_pbvh) {
       ResourceHandleRange handle = manager.unique_handle_for_sculpt(ob_ref);
 
-      SculptBatchFeature sculpt_batch_features_ = (show_face_set_ ? SCULPT_BATCH_FACE_SET :
-                                                                    SCULPT_BATCH_DEFAULT) |
-                                                  (show_mask_ ? SCULPT_BATCH_MASK :
-                                                                SCULPT_BATCH_DEFAULT);
+      SculptBatchFeature sculpt_batch_features_ = (draw_face_set ? SCULPT_BATCH_FACE_SET :
+                                                                   SCULPT_BATCH_DEFAULT) |
+                                                  (draw_mask ? SCULPT_BATCH_MASK :
+                                                               SCULPT_BATCH_DEFAULT);
 
       for (SculptBatch &batch : sculpt_batches_get(ob_ref.object, sculpt_batch_features_)) {
-        mesh_ps_->draw(batch.batch, handle);
+        mesh_ps_->draw_ranges(batch.batch, batch.ranges, handle);
       }
     }
     else {

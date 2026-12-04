@@ -35,7 +35,9 @@
 
 #include "DEG_depsgraph_query.hh"
 
+#include "GPU_attribute_convert.hh"
 #include "GPU_batch.hh"
+#include "GPU_index_buffer.hh"
 #include "GPU_vertex_buffer.hh"
 
 #include "DRW_engine.hh"
@@ -203,25 +205,6 @@ struct Buffer {
   {
     return IndexRange(this->offsets[node_index], this->sizes[node_index]);
   }
-
-  /**
-   * \brief The sub-range of a scratch buffer that node #node_index occupies.
-   */
-  IndexRange scratch_range(int node_index, int64_t scratch_offset) const
-  {
-    return this->acquired[node_index] ? IndexRange(scratch_offset, this->sizes[node_index]) :
-                                        IndexRange(scratch_offset, 0);
-  }
-};
-
-/**
- * \brief Scratch buffer offsets for modified nodes.
- *
- * \note `#offsets[n]` refers to the n-th staged node (scratch index), not to the PBVH node index.
- */
-struct ScratchOffsets {
-  Array<int64_t> offsets;
-  int64_t total = 0;
 };
 
 /**
@@ -357,18 +340,19 @@ class DrawCacheImpl : public DrawCache {
   Array<int> material_indices_;
 
   /**
-   * \brief Shared index buffer with space bookkeeping and the per-node subranges.
+   * \brief Shared index buffer with space bookkeeping and per-node upload tracking.
    */
   struct IBOFamily {
     /** \brief Per-node location of its data inside the shared index buffer. */
     Buffer buffer;
     /** \brief Index buffer containing all indices. */
     gpu::IndexBufPtr ibo;
-    /** \brief Per node a sub-range of ibo. */
-    Vector<gpu::IndexBufPtr> ibos;
+    BitVector<> valid;
+
+    void invalidate(const IndexMask &node_mask);
 
     /**
-     * \brief Recalculate this family's node ranges and free the sub-buffers that moved.
+     * \brief Recalculate this family's node ranges and invalidate ranges that moved.
      *
      * \return True when the shared index buffer has to be reallocated.
      */
@@ -379,17 +363,18 @@ class DrawCacheImpl : public DrawCache {
     /**
      * \brief Ensure the shared index buffer is large enough to hold the assigned space.
      *
-     * When this requires growing (or creating) the buffer, existing data is copied over and
-     * existing sub-ranges are recreated.
+     * When this requires growing (or creating) the buffer, existing data is copied over.
      */
     void ensure_capacity();
 
     /**
-     * \brief Upload the staged indices of each node and recreate its sub-range of #ibo.
+     * \brief Stream updated indices of #node_mask into #ibo in chunked batches written directly
+     * into backend staging memory and mark them valid.
      */
-    void commit_subranges(const IndexMask &node_mask,
-                          const ScratchOffsets &scratch_offsets,
-                          Span<uint32_t> scratch_buffer);
+    void stream_upload(
+        const IndexMask &node_mask,
+        FunctionRef<void(Span<int> batch_nodes, Span<int64_t> batch_offsets, uint32_t *dst)>
+            fill_batch);
   };
   IBOFamily ibo_lines_;
   IBOFamily ibo_lines_coarse_;
@@ -407,20 +392,13 @@ class DrawCacheImpl : public DrawCache {
   Map<AttributeRequest, AttributeData> attribute_vbos_;
 
   /**
-   * \brief Cached batches for a given setup.
-   *
-   * Batches hold raw pointers to the shared attribute VBOs and index subranges. Those pointers
-   * become stale when the underlying buffers are reallocated.
+   * The batch holds raw pointers to the shared attribute VBOs and full shared index buffer. Those
+   * pointers become stale when an underlying buffer is reallocated.
    */
   struct BatchCache {
-    Vector<Batch *> batches;
-    /**
-     * \brief Nodes whose batch references a buffer that has since been reallocated.
-     *
-     * Tracked per node rather than for the whole cache, because a viewport only rebuilds the
-     * batches of the nodes it draws. If all nodes are rebuilt, this can become a single boolean.
-     */
-    BitVector<> dirty;
+    Batch *batch = nullptr;
+    uint8_t vbo_count = 0;
+    bool dirty = true;
   };
 
   /** Batches for drawing wireframe geometry. */
@@ -457,20 +435,20 @@ class DrawCacheImpl : public DrawCache {
   void tag_masks_changed(const IndexMask &node_mask) override;
   void tag_attribute_changed(const IndexMask &node_mask, StringRef attribute_name) override;
 
-  Span<Batch *> ensure_tris_batches(const Object &object,
-                                    const bke::pbvh::Tree &pbvh,
-                                    const ViewportRequest &request,
-                                    const IndexMask &nodes_to_update) override;
+  DrawData ensure_tris_batch(const Object &object,
+                             const bke::pbvh::Tree &pbvh,
+                             const ViewportRequest &request,
+                             const IndexMask &nodes_to_update) override;
 
-  Span<Batch *> ensure_lines_batches(const Object &object,
-                                     const bke::pbvh::Tree &pbvh,
-                                     const ViewportRequest &request,
-                                     const IndexMask &nodes_to_update) override;
+  DrawData ensure_lines_batch(const Object &object,
+                              const bke::pbvh::Tree &pbvh,
+                              const ViewportRequest &request,
+                              const IndexMask &nodes_to_update) override;
 
-  Span<Batch *> ensure_lines_internal_batches(const Object &object,
-                                              const bke::pbvh::Tree &pbvh,
-                                              const ViewportRequest &request,
-                                              const IndexMask &nodes_to_update) override;
+  DrawData ensure_lines_internal_batch(const Object &object,
+                                       const bke::pbvh::Tree &pbvh,
+                                       const ViewportRequest &request,
+                                       const IndexMask &nodes_to_update) override;
 
   Span<int> ensure_material_indices(const Object &object, const bke::pbvh::Tree &pbvh) override;
 
@@ -501,22 +479,22 @@ class DrawCacheImpl : public DrawCache {
                                        const AttributeRequest &attr,
                                        const IndexMask &node_mask);
 
-  Span<gpu::IndexBufPtr> ensure_tri_indices(const Object &object,
-                                            const OrigMeshData &orig_mesh_data,
-                                            const IndexMask &node_mask,
-                                            bool coarse);
+  void ensure_tri_indices(const Object &object,
+                          const OrigMeshData &orig_mesh_data,
+                          const IndexMask &node_mask,
+                          bool coarse);
 
-  Span<Batch *> ensure_lines_batches_common(const Object &object,
-                                            const bke::pbvh::Tree &pbvh_to_draw,
-                                            const ViewportRequest &request,
-                                            const IndexMask &nodes_to_update,
-                                            bool internal_edges);
+  DrawData ensure_lines_batch_common(const Object &object,
+                                     const bke::pbvh::Tree &pbvh_to_draw,
+                                     const ViewportRequest &request,
+                                     const IndexMask &nodes_to_update,
+                                     bool internal_edges);
 
-  Span<gpu::IndexBufPtr> ensure_lines_indices(const Object &object,
-                                              const OrigMeshData &orig_mesh_data,
-                                              const IndexMask &node_mask,
-                                              bool coarse,
-                                              bool internal_edges);
+  void ensure_lines_indices(const Object &object,
+                            const OrigMeshData &orig_mesh_data,
+                            const IndexMask &node_mask,
+                            bool coarse,
+                            bool internal_edges);
 };
 
 void DrawCacheImpl::AttributeData::tag_dirty(const IndexMask &node_mask)
@@ -591,120 +569,104 @@ DrawCache &ensure_draw_data(std::unique_ptr<bke::pbvh::DrawCache> &ptr)
   return dynamic_cast<DrawCache &>(*ptr);
 }
 
-BLI_NOINLINE static void free_ibos(const MutableSpan<gpu::IndexBufPtr> ibos,
-                                   const IndexMask &node_mask)
+void DrawCacheImpl::IBOFamily::invalidate(const IndexMask &node_mask)
 {
   IndexMaskMemory memory;
-  const IndexMask mask = IndexMask::from_intersection(node_mask, ibos.index_range(), memory);
-  mask.foreach_index([&](const int node_index) { ibos[node_index].reset(); });
+  const IndexMask mask = IndexMask::from_intersection(node_mask, valid.index_range(), memory);
+  mask.foreach_index([&](const int node_index) { valid[node_index].reset(); });
 }
 
-/**
- * Upload a node's index data to the shared IBO. Zero-length ranges (a leaf with no visible
- * geometry) are skipped.
- */
-static void update_ibos_subrange(gpu::IndexBuf &ibo_shared,
-                                 const IndexRange dst_range,
-                                 const uint32_t *host_data)
+static constexpr int64_t UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
+
+static void ensure_device_vbo(DrawCacheImpl::AttributeData &attr_vbo,
+                              const GPUVertFormat &format,
+                              const int64_t vert_len)
 {
-  if (dst_range.is_empty()) {
+  if (vert_len <= 0) {
     return;
   }
-  GPU_indexbuf_update_sub(&ibo_shared,
-                          uint(dst_range.start()) * sizeof(uint32_t),
-                          uint(dst_range.size()) * sizeof(uint32_t),
-                          host_data);
-}
-
-static ScratchOffsets build_scratch_offsets(const Buffer &buffer, const IndexMask &node_mask)
-{
-  ScratchOffsets result;
-  if (node_mask.is_empty()) {
-    return result;
-  }
-  result.offsets = Array<int64_t>(node_mask.size());
-  int64_t offset = 0;
-  node_mask.foreach_index([&](const int node_index, const int scratch_index) {
-    result.offsets[scratch_index] = offset;
-    if (buffer.acquired[node_index]) {
-      offset += buffer.sizes[node_index];
-    }
-  });
-  result.total = offset;
-  return result;
-}
-
-/**
- * \brief Staging offsets for an initial vertex buffer build.
- *
- * Nodes are staged at their absolute VBO offsets so that the full-sized scratch buffer can be
- * promoted to the final vertex buffer.
- */
-static ScratchOffsets build_vbo_initial_offsets(const Buffer &buffer, const IndexMask &node_mask)
-{
-  ScratchOffsets result;
-  if (node_mask.is_empty()) {
-    return result;
-  }
-  result.offsets = Array<int64_t>(node_mask.size());
-  node_mask.foreach_index([&](const int node_index, const int scratch_index) {
-    result.offsets[scratch_index] = buffer.offsets[node_index];
-  });
-  result.total = buffer.space.size();
-  return result;
-}
-
-static gpu::VertBufPtr create_vbo_scratch_buffer(const GPUVertFormat &format, const int64_t total)
-{
-  gpu::VertBufPtr scratch = gpu::VertBufPtr(
-      GPU_vertbuf_create_with_format_ex(format, GPU_USAGE_STATIC));
-  scratch->allocate(uint32_t(total));
-  return scratch;
-}
-
-/**
- * \brief Upload staged vertex data and commit it to the final vertex buffer.
- *
- * \note Will promote the staging buffer to the final vertex buffer for initial
- * uploads.
- */
-static void finalize_vbo_update(DrawCacheImpl::AttributeData &attr_vbo,
-                                const Buffer &vbo,
-                                const int vert_len,
-                                const IndexMask &node_mask,
-                                const ScratchOffsets &scratch_offsets,
-                                gpu::VertBufPtr &scratch_vbo)
-{
-  scratch_vbo->upload();
   if (attr_vbo.vbo == nullptr) {
-    attr_vbo.vbo = std::move(scratch_vbo);
+    attr_vbo.vbo = gpu::VertBufPtr(
+        GPU_vertbuf_create_with_format_ex(format, GPU_USAGE_DEVICE_ONLY));
+    attr_vbo.vbo->allocate(uint32_t(vert_len));
+    attr_vbo.vbo->upload();
+  }
+  else {
+    attr_vbo.ensure_buffer_capacity(uint64_t(vert_len));
+  }
+}
+
+static void stream_vbo_update(
+    DrawCacheImpl::AttributeData &attr_vbo,
+    const GPUVertFormat &format,
+    const Buffer &vbo,
+    const int vert_len,
+    const IndexMask &node_mask,
+    const FunctionRef<void(Span<int> batch_nodes, Span<int64_t> batch_offsets, uchar *dst)>
+        fill_batch)
+{
+  if (node_mask.is_empty() || vert_len <= 0) {
     return;
   }
-  attr_vbo.ensure_buffer_capacity(vert_len);
-  /* Copy all dirty nodes with a single command. The destination ranges are disjoint slices of the
-   * shared vertex buffer and the source ranges are disjoint slices of the scratch buffer, so the
-   * ranges cannot overlap and can share one copy command (and its barriers). */
+  ensure_device_vbo(attr_vbo, format, vert_len);
+
+  const int64_t stride = attr_vbo.vbo->format.stride;
+  const int64_t max_verts_per_batch = std::max<int64_t>(1, UPLOAD_CHUNK_BYTES / stride);
+
+  Vector<int> batch_nodes;
+  Vector<int64_t> batch_offsets;
   Vector<gpu::VertBufCopyRange> ranges;
-  ranges.reserve(node_mask.size());
-  node_mask.foreach_index([&](const int node_index, const int scratch_index) {
+  int64_t batch_verts = 0;
+
+  auto flush_batch = [&]() {
+    if (batch_verts == 0) {
+      batch_nodes.clear();
+      batch_offsets.clear();
+      ranges.clear();
+      return;
+    }
+    attr_vbo.vbo->update_sub(uint(batch_verts), ranges, [&](void *dst) {
+      fill_batch(batch_nodes, batch_offsets, static_cast<uchar *>(dst));
+    });
+    batch_nodes.clear();
+    batch_offsets.clear();
+    ranges.clear();
+    batch_verts = 0;
+  };
+
+  node_mask.foreach_index([&](const int node_index) {
+    if (!vbo.acquired[node_index]) {
+      return;
+    }
     const IndexRange dst_range = vbo.index_range(node_index);
     if (dst_range.is_empty()) {
       return;
     }
-    ranges.append(gpu::VertBufCopyRange{uint(scratch_offsets.offsets[scratch_index]),
-                                        uint(dst_range.start()),
-                                        uint(dst_range.size())});
-  });
-  if (!ranges.is_empty()) {
-    attr_vbo.vbo->copy_sub(*scratch_vbo, ranges);
-  }
-}
+    const int64_t node_verts = dst_range.size();
+    if (batch_verts > 0 && batch_verts + node_verts > max_verts_per_batch) {
+      flush_batch();
+    }
+    const int64_t src_start = batch_verts;
+    batch_nodes.append(node_index);
+    batch_offsets.append(src_start);
+    batch_verts += node_verts;
 
-BLI_NOINLINE static void free_batches(const MutableSpan<Batch *> batches)
-{
-  for (Batch *&batch : batches) {
-    MEM_SAFE_DELETE(batch);
-  }
+    const uint u_src = uint(src_start);
+    const uint u_dst = uint(dst_range.start());
+    const uint u_len = uint(node_verts);
+    if (!ranges.is_empty()) {
+      gpu::VertBufCopyRange &prev = ranges.last();
+      if (prev.source_first_vertex + prev.vertex_len == u_src &&
+          prev.dest_first_vertex + prev.vertex_len == u_dst)
+      {
+        prev.vertex_len += u_len;
+        return;
+      }
+    }
+    ranges.append(gpu::VertBufCopyRange{u_src, u_dst, u_len});
+  });
+
+  flush_batch();
 }
 
 static const GPUVertFormat &position_format()
@@ -717,7 +679,7 @@ static const GPUVertFormat &position_format()
 static const GPUVertFormat &normal_format()
 {
   static const GPUVertFormat format = GPU_vertformat_from_attribute(
-      "nor", gpu::VertAttrType::SNORM_16_16_16_16);
+      "nor", gpu::VertAttrType::SNORM_10_10_10_2);
   return format;
 }
 
@@ -759,25 +721,17 @@ static GPUVertFormat attribute_format(const OrigMeshData &orig_mesh_data,
   return format;
 }
 
-inline short4 normal_float_to_short(const float3 &value)
-{
-  short3 result;
-  normal_float_to_short_v3(result, value);
-  return short4(result.x, result.y, result.z, 0);
-}
-
 template<typename T>
 void extract_data_vert_mesh(const OffsetIndices<int> faces,
                             const Span<int> corner_verts,
                             const Span<T> attribute,
                             const Span<int> face_indices,
-                            gpu::VertBuf &vbo,
-                            const IndexRange scratch_range)
+                            MutableSpan<typename AttributeConverter<T>::VBOType> dst)
 {
   PRF_scope(ProfileCategory::Draw);
   using Converter = AttributeConverter<T>;
   using VBOType = typename Converter::VBOType;
-  VBOType *data = vbo.data<VBOType>().data() + scratch_range.start();
+  VBOType *data = dst.data();
   VBOType *data_start = data;
   for (const int face : face_indices) {
     for (const int vert : corner_verts.slice(faces[face])) {
@@ -786,7 +740,7 @@ void extract_data_vert_mesh(const OffsetIndices<int> faces,
     }
   }
   UNUSED_VARS_NDEBUG(data_start);
-  BLI_assert(data == data_start + scratch_range.size());
+  BLI_assert(data == data_start + dst.size());
 }
 
 template<typename T>
@@ -795,8 +749,7 @@ void extract_data_vert_multires(const int faces_per_corner,
                                 const bke::multiresolution::BaseTopology &base_topo,
                                 const Span<T> attribute,
                                 const bke::pbvh::MultiresNode &node,
-                                gpu::VertBuf &vbo,
-                                const IndexRange scratch_range)
+                                MutableSpan<typename AttributeConverter<T>::VBOType> dst)
 {
   PRF_scope(ProfileCategory::Draw);
   const Span<int> node_faces = node.faces();
@@ -804,7 +757,7 @@ void extract_data_vert_multires(const int faces_per_corner,
 
   using Converter = AttributeConverter<T>;
   using VBOType = typename Converter::VBOType;
-  VBOType *data = vbo.data<VBOType>().data() + scratch_range.start();
+  VBOType *data = dst.data();
   VBOType *data_start = data;
 
   for (const int j : node_faces.index_range()) {
@@ -821,21 +774,20 @@ void extract_data_vert_multires(const int faces_per_corner,
   }
 
   UNUSED_VARS_NDEBUG(data_start);
-  BLI_assert(data == data_start + scratch_range.size());
+  BLI_assert(data == data_start + dst.size());
 }
 
 template<typename T>
 void extract_data_face_mesh(const OffsetIndices<int> faces,
                             const Span<T> attribute,
                             const Span<int> face_indices,
-                            gpu::VertBuf &vbo,
-                            const IndexRange scratch_range)
+                            MutableSpan<typename AttributeConverter<T>::VBOType> dst)
 {
   PRF_scope(ProfileCategory::Draw);
   using Converter = AttributeConverter<T>;
   using VBOType = typename Converter::VBOType;
 
-  VBOType *data = vbo.data<VBOType>().data() + scratch_range.start();
+  VBOType *data = dst.data();
   VBOType *data_start = data;
   for (const int face : face_indices) {
     const int face_size = faces[face].size();
@@ -843,21 +795,20 @@ void extract_data_face_mesh(const OffsetIndices<int> faces,
     data += face_size;
   }
   UNUSED_VARS_NDEBUG(data_start);
-  BLI_assert(data == data_start + scratch_range.size());
+  BLI_assert(data == data_start + dst.size());
 }
 
 template<typename T>
 void extract_data_corner_mesh(const OffsetIndices<int> faces,
                               const Span<T> attribute,
                               const Span<int> face_indices,
-                              gpu::VertBuf &vbo,
-                              const IndexRange scratch_range)
+                              MutableSpan<typename AttributeConverter<T>::VBOType> dst)
 {
   PRF_scope(ProfileCategory::Draw);
   using Converter = AttributeConverter<T>;
   using VBOType = typename Converter::VBOType;
 
-  VBOType *data = vbo.data<VBOType>().data() + scratch_range.start();
+  VBOType *data = dst.data();
   VBOType *data_start = data;
   for (const int face : face_indices) {
     for (const int corner : faces[face]) {
@@ -866,7 +817,7 @@ void extract_data_corner_mesh(const OffsetIndices<int> faces,
     }
   }
   UNUSED_VARS_NDEBUG(data_start);
-  BLI_assert(data == data_start + scratch_range.size());
+  BLI_assert(data == data_start + dst.size());
 }
 
 template<typename T> const T &bmesh_cd_vert_get(const BMVert &vert, const int offset)
@@ -887,13 +838,12 @@ template<typename T> const T &bmesh_cd_face_get(const BMFace &face, const int of
 template<typename T>
 void extract_data_vert_bmesh(const Set<BMFace *, 0> &faces,
                              const int cd_offset,
-                             gpu::VertBuf &vbo,
-                             const IndexRange scratch_range)
+                             MutableSpan<typename AttributeConverter<T>::VBOType> dst)
 {
   PRF_scope(ProfileCategory::Draw);
   using Converter = AttributeConverter<T>;
   using VBOType = typename Converter::VBOType;
-  VBOType *data = vbo.data<VBOType>().data() + scratch_range.start();
+  VBOType *data = dst.data();
   VBOType *data_start = data;
 
   for (const BMFace *face : faces) {
@@ -909,19 +859,18 @@ void extract_data_vert_bmesh(const Set<BMFace *, 0> &faces,
     data++;
   }
   UNUSED_VARS_NDEBUG(data_start);
-  BLI_assert(data == data_start + scratch_range.size());
+  BLI_assert(data == data_start + dst.size());
 }
 
 template<typename T>
 void extract_data_face_bmesh(const Set<BMFace *, 0> &faces,
                              const int cd_offset,
-                             gpu::VertBuf &vbo,
-                             const IndexRange scratch_range)
+                             MutableSpan<typename AttributeConverter<T>::VBOType> dst)
 {
   PRF_scope(ProfileCategory::Draw);
   using Converter = AttributeConverter<T>;
   using VBOType = typename Converter::VBOType;
-  VBOType *data = vbo.data<VBOType>().data() + scratch_range.start();
+  VBOType *data = dst.data();
   VBOType *data_start = data;
 
   for (const BMFace *face : faces) {
@@ -932,19 +881,18 @@ void extract_data_face_bmesh(const Set<BMFace *, 0> &faces,
     data += 3;
   }
   UNUSED_VARS_NDEBUG(data_start);
-  BLI_assert(data == data_start + scratch_range.size());
+  BLI_assert(data == data_start + dst.size());
 }
 
 template<typename T>
 void extract_data_corner_bmesh(const Set<BMFace *, 0> &faces,
                                const int cd_offset,
-                               gpu::VertBuf &vbo,
-                               const IndexRange scratch_range)
+                               MutableSpan<typename AttributeConverter<T>::VBOType> dst)
 {
   PRF_scope(ProfileCategory::Draw);
   using Converter = AttributeConverter<T>;
   using VBOType = typename Converter::VBOType;
-  VBOType *data = vbo.data<VBOType>().data() + scratch_range.start();
+  VBOType *data = dst.data();
   VBOType *data_start = data;
 
   for (const BMFace *face : faces) {
@@ -960,7 +908,7 @@ void extract_data_corner_bmesh(const Set<BMFace *, 0> &faces,
     data++;
   }
   UNUSED_VARS_NDEBUG(data_start);
-  BLI_assert(data == data_start + scratch_range.size());
+  BLI_assert(data == data_start + dst.size());
 }
 
 static int count_visible_tris_bmesh(const Set<BMFace *, 0> &faces)
@@ -972,11 +920,11 @@ static int count_visible_tris_bmesh(const Set<BMFace *, 0> &faces)
 
 DrawCacheImpl::~DrawCacheImpl()
 {
-  free_batches(lines_batches_.batches);
-  free_batches(lines_batches_coarse_.batches);
-  free_batches(lines_batches_internal_.batches);
+  MEM_SAFE_DELETE(lines_batches_.batch);
+  MEM_SAFE_DELETE(lines_batches_coarse_.batch);
+  MEM_SAFE_DELETE(lines_batches_internal_.batch);
   for (BatchCache &batch_cache : tris_batches_.values()) {
-    free_batches(batch_cache.batches);
+    MEM_SAFE_DELETE(batch_cache.batch);
   }
 }
 
@@ -994,11 +942,11 @@ void DrawCacheImpl::free_nodes_with_changed_topology(const bke::pbvh::Tree &pbvh
 
   dirty_topology_.clear_and_shrink();
 
-  free_ibos(ibo_lines_.ibos, nodes_to_free);
-  free_ibos(ibo_lines_coarse_.ibos, nodes_to_free);
-  free_ibos(ibo_lines_internal_.ibos, nodes_to_free);
-  free_ibos(ibo_tris_.ibos, nodes_to_free);
-  free_ibos(ibo_tris_coarse_.ibos, nodes_to_free);
+  ibo_lines_.invalidate(nodes_to_free);
+  ibo_lines_coarse_.invalidate(nodes_to_free);
+  ibo_lines_internal_.invalidate(nodes_to_free);
+  ibo_tris_.invalidate(nodes_to_free);
+  ibo_tris_coarse_.invalidate(nodes_to_free);
 
   if (pbvh.type() == bke::pbvh::Type::BMesh) {
     /* For BMesh, VBOs are only filled with data for visible triangles, and topology can also
@@ -1192,7 +1140,7 @@ static void calc_lines_index_counts(const Object &object,
                                     MutableSpan<int> counts)
 {
   PRF_scope(ProfileCategory::Draw);
-  /* Internal lines only exist for non-coarse multires, see #ensure_lines_batches_common. */
+  /* Internal lines only exist for non-coarse multires, see #ensure_lines_batch_common. */
   BLI_assert(!internal_edges || (!coarse && pbvh.type() == bke::pbvh::Type::Multires));
   switch (pbvh.type()) {
     case bke::pbvh::Type::Mesh: {
@@ -1351,7 +1299,6 @@ static void update_positions_mesh(const Object &object,
                                   const Buffer &vbo,
                                   const int vert_len,
                                   const IndexMask &node_mask,
-                                  const ScratchOffsets &scratch_offsets,
                                   DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1361,31 +1308,32 @@ static void update_positions_mesh(const Object &object,
   const OffsetIndices<int> faces = mesh.faces();
   const Span<int> corner_verts = mesh.corner_verts();
   const Span<float3> vert_positions = bke::pbvh::vert_positions_eval_from_eval(object);
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(position_format(),
-                                                          scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        const IndexRange scratch_range = vbo.scratch_range(node_index,
-                                                           scratch_offsets.offsets[scratch_index]);
-        extract_data_vert_mesh<float3>(faces,
-                                       corner_verts,
-                                       vert_positions,
-                                       nodes[node_index].faces(),
-                                       *scratch_vbo,
-                                       scratch_range);
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+  stream_vbo_update(
+      attr_vbo,
+      position_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float3 *dst_data = reinterpret_cast<float3 *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            extract_data_vert_mesh<float3>(
+                faces,
+                corner_verts,
+                vert_positions,
+                nodes[node_index].faces(),
+                MutableSpan<float3>(dst_data + batch_offsets[i], vbo.sizes[node_index]));
+          }
+        });
+      });
 }
 
 static void update_normals_mesh(const Object &object,
                                 const Buffer &vbo,
                                 const int vert_len,
                                 const IndexMask &node_mask,
-                                const ScratchOffsets &scratch_offsets,
                                 DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1398,33 +1346,39 @@ static void update_normals_mesh(const Object &object,
   const Span<float3> face_normals = bke::pbvh::face_normals_eval_from_eval(object);
   const bke::AttributeAccessor attributes = mesh.attributes();
   const VArraySpan sharp_faces = *attributes.lookup<bool>("sharp_face", bke::AttrDomain::Face);
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(normal_format(), scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        short4 *data = scratch_vbo->data<short4>().data() + scratch_offsets.offsets[scratch_index];
-        short4 *data_start = data;
+  stream_vbo_update(
+      attr_vbo,
+      normal_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        int1010102_norm *dst_data = reinterpret_cast<int1010102_norm *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            int1010102_norm *data = dst_data + batch_offsets[i];
+            int1010102_norm *data_start = data;
 
-        for (const int face : nodes[node_index].faces()) {
-          if (!sharp_faces.is_empty() && sharp_faces[face]) {
-            const int face_size = faces[face].size();
-            std::fill_n(data, face_size, normal_float_to_short(face_normals[face]));
-            data += face_size;
-          }
-          else {
-            for (const int vert : corner_verts.slice(faces[face])) {
-              *data = normal_float_to_short(vert_normals[vert]);
-              data++;
+            for (const int face : nodes[node_index].faces()) {
+              if (!sharp_faces.is_empty() && sharp_faces[face]) {
+                const int face_size = faces[face].size();
+                std::fill_n(
+                    data, face_size, gpu::convert_normal<int1010102_norm>(face_normals[face]));
+                data += face_size;
+              }
+              else {
+                for (const int vert : corner_verts.slice(faces[face])) {
+                  *data = gpu::convert_normal<int1010102_norm>(vert_normals[vert]);
+                  data++;
+                }
+              }
             }
+            UNUSED_VARS_NDEBUG(data_start);
+            BLI_assert(data == data_start + vbo.sizes[node_index]);
           }
-        }
-        UNUSED_VARS_NDEBUG(data_start);
-        BLI_assert(data == data_start + vbo.sizes[node_index]);
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+        });
+      });
 }
 
 BLI_NOINLINE static void update_masks_mesh(const Object &object,
@@ -1432,7 +1386,6 @@ BLI_NOINLINE static void update_masks_mesh(const Object &object,
                                            const Buffer &vbo,
                                            const int vert_len,
                                            const IndexMask &node_mask,
-                                           const ScratchOffsets &scratch_offsets,
                                            DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1443,37 +1396,40 @@ BLI_NOINLINE static void update_masks_mesh(const Object &object,
   const Span<int> corner_verts = mesh.corner_verts();
   const VArraySpan mask = *orig_mesh_data.attributes.lookup<float>(".sculpt_mask",
                                                                    bke::AttrDomain::Point);
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(mask_format(), scratch_offsets.total);
-  if (!mask.is_empty()) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          float *data = scratch_vbo->data<float>().data() + scratch_offsets.offsets[scratch_index];
-          float *data_start = data;
-          for (const int face : nodes[node_index].faces()) {
-            for (const int vert : corner_verts.slice(faces[face])) {
-              *data = mask[vert];
-              data++;
+  stream_vbo_update(
+      attr_vbo,
+      mask_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float *dst_data = reinterpret_cast<float *>(dst);
+        if (!mask.is_empty()) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              float *data = dst_data + batch_offsets[i];
+              float *data_start = data;
+              for (const int face : nodes[node_index].faces()) {
+                for (const int vert : corner_verts.slice(faces[face])) {
+                  *data = mask[vert];
+                  data++;
+                }
+              }
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
             }
-          }
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          scratch_vbo->data<float>()
-              .slice(scratch_offsets.offsets[scratch_index],
-                     vbo.acquired[node_index] ? vbo.sizes[node_index] : 0)
-              .fill(0.0f);
-        },
-        exec_mode::grain_size(64));
-  }
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], 0.0f);
+            }
+          });
+        }
+      });
 }
 
 BLI_NOINLINE static void update_face_sets_mesh(const Object &object,
@@ -1481,7 +1437,6 @@ BLI_NOINLINE static void update_face_sets_mesh(const Object &object,
                                                const Buffer &vbo,
                                                const int vert_len,
                                                const IndexMask &node_mask,
-                                               const ScratchOffsets &scratch_offsets,
                                                DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1493,49 +1448,50 @@ BLI_NOINLINE static void update_face_sets_mesh(const Object &object,
   const int color_seed = orig_mesh_data.face_set_seed;
   const VArraySpan face_sets = *orig_mesh_data.attributes.lookup<int>(".sculpt_face_set",
                                                                       bke::AttrDomain::Face);
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(face_set_format(),
-                                                          scratch_offsets.total);
-  if (!face_sets.is_empty()) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          uchar4 *data = scratch_vbo->data<uchar4>().data() +
-                         scratch_offsets.offsets[scratch_index];
-          uchar4 *data_start = data;
-          for (const int face : nodes[node_index].faces()) {
-            const int id = face_sets[face];
+  stream_vbo_update(
+      attr_vbo,
+      face_set_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        uchar4 *dst_data = reinterpret_cast<uchar4 *>(dst);
+        if (!face_sets.is_empty()) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              uchar4 *data = dst_data + batch_offsets[i];
+              uchar4 *data_start = data;
+              for (const int face : nodes[node_index].faces()) {
+                const int id = face_sets[face];
 
-            uchar4 fset_color(UCHAR_MAX);
-            if (id != color_default) {
-              BKE_paint_face_set_overlay_color_get(id, color_seed, fset_color);
-            }
-            else {
-              /* Skip for the default color face set to render it white. */
-              fset_color[0] = fset_color[1] = fset_color[2] = UCHAR_MAX;
-            }
+                uchar4 fset_color(UCHAR_MAX);
+                if (id != color_default) {
+                  BKE_paint_face_set_overlay_color_get(id, color_seed, fset_color);
+                }
+                else {
+                  /* Skip for the default color face set to render it white. */
+                  fset_color[0] = fset_color[1] = fset_color[2] = UCHAR_MAX;
+                }
 
-            const int face_size = faces[face].size();
-            std::fill_n(data, face_size, fset_color);
-            data += face_size;
-          }
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          scratch_vbo->data<uchar4>()
-              .slice(scratch_offsets.offsets[scratch_index],
-                     vbo.acquired[node_index] ? vbo.sizes[node_index] : 0)
-              .fill(uchar4(255));
-        },
-        exec_mode::grain_size(64));
-  }
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+                const int face_size = faces[face].size();
+                std::fill_n(data, face_size, fset_color);
+                data += face_size;
+              }
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
+            }
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], uchar4(255));
+            }
+          });
+        }
+      });
 }
 
 BLI_NOINLINE static void update_generic_attribute_mesh(const Object &object,
@@ -1544,7 +1500,6 @@ BLI_NOINLINE static void update_generic_attribute_mesh(const Object &object,
                                                        const int vert_len,
                                                        const StringRef name,
                                                        const IndexMask &node_mask,
-                                                       const ScratchOffsets &scratch_offsets,
                                                        DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1560,42 +1515,41 @@ BLI_NOINLINE static void update_generic_attribute_mesh(const Object &object,
   }
   const bke::AttrType data_type = bke::cpp_type_to_attribute_type(attr.varray.type());
   const GPUVertFormat format = attribute_format(orig_mesh_data, name, data_type);
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(format, scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        const IndexRange scratch_range = vbo.scratch_range(node_index,
-                                                           scratch_offsets.offsets[scratch_index]);
-        bke::attribute_math::to_static_type(attr.varray.type(), [&]<typename T>() {
-          if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
-            const VArraySpan<T> src = attr.varray.typed<T>();
-            switch (attr.domain) {
-              case bke::AttrDomain::Point:
-                extract_data_vert_mesh<T>(faces,
-                                          corner_verts,
-                                          src,
-                                          nodes[node_index].faces(),
-                                          *scratch_vbo,
-                                          scratch_range);
-                break;
-              case bke::AttrDomain::Face:
-                extract_data_face_mesh<T>(
-                    faces, src, nodes[node_index].faces(), *scratch_vbo, scratch_range);
-                break;
-              case bke::AttrDomain::Corner:
-                extract_data_corner_mesh<T>(
-                    faces, src, nodes[node_index].faces(), *scratch_vbo, scratch_range);
-                break;
-              default:
-                BLI_assert_unreachable();
-            }
-          }
-        });
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+  bke::attribute_math::to_static_type(attr.varray.type(), [&]<typename T>() {
+    if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
+      using VBOType = typename AttributeConverter<T>::VBOType;
+      const VArraySpan<T> src = attr.varray.typed<T>();
+      stream_vbo_update(
+          attr_vbo,
+          format,
+          vbo,
+          vert_len,
+          node_mask,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+            VBOType *dst_data = reinterpret_cast<VBOType *>(dst);
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                MutableSpan<VBOType> node_dst(dst_data + batch_offsets[i], vbo.sizes[node_index]);
+                switch (attr.domain) {
+                  case bke::AttrDomain::Point:
+                    extract_data_vert_mesh<T>(
+                        faces, corner_verts, src, nodes[node_index].faces(), node_dst);
+                    break;
+                  case bke::AttrDomain::Face:
+                    extract_data_face_mesh<T>(faces, src, nodes[node_index].faces(), node_dst);
+                    break;
+                  case bke::AttrDomain::Corner:
+                    extract_data_corner_mesh<T>(faces, src, nodes[node_index].faces(), node_dst);
+                    break;
+                  default:
+                    BLI_assert_unreachable();
+                }
+              }
+            });
+          });
+    }
+  });
 }
 
 static void update_positions_multires(const Object &object,
@@ -1603,33 +1557,33 @@ static void update_positions_multires(const Object &object,
                                       const Buffer &vbo,
                                       const int vert_len,
                                       const IndexMask &node_mask,
-                                      const ScratchOffsets &scratch_offsets,
                                       DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
   const MultiresDrawView view = MultiresDrawView::get(object, pbvh);
   const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
 
-  if (node_mask.is_empty()) {
-    return;
-  }
-
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(position_format(),
-                                                          scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        const IndexRange scratch_range = vbo.scratch_range(node_index,
-                                                           scratch_offsets.offsets[scratch_index]);
-        extract_data_vert_multires<float3>(view.faces_per_corner,
-                                           view.corner_verts,
-                                           view.base_topo,
-                                           view.positions,
-                                           nodes[node_index],
-                                           *scratch_vbo,
-                                           scratch_range);
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+  stream_vbo_update(
+      attr_vbo,
+      position_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float3 *dst_data = reinterpret_cast<float3 *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            extract_data_vert_multires<float3>(
+                view.faces_per_corner,
+                view.corner_verts,
+                view.base_topo,
+                view.positions,
+                nodes[node_index],
+                MutableSpan<float3>(dst_data + batch_offsets[i], vbo.sizes[node_index]));
+          }
+        });
+      });
 }
 
 static void update_normals_multires(const Object &object,
@@ -1637,7 +1591,6 @@ static void update_normals_multires(const Object &object,
                                     const Buffer &vbo,
                                     const int vert_len,
                                     const IndexMask &node_mask,
-                                    const ScratchOffsets &scratch_offsets,
                                     DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1646,56 +1599,58 @@ static void update_normals_multires(const Object &object,
   const Span<int> corner_verts = view.corner_verts;
   const OffsetIndices<int> base_faces = view.base_topo.faces;
   const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
-
-  if (node_mask.is_empty()) {
-    return;
-  }
-
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(normal_format(), scratch_offsets.total);
-
   const int faces_per_corner = view.faces_per_corner;
 
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        short4 *data = scratch_vbo->data<short4>().data() + scratch_offsets.offsets[scratch_index];
-        short4 *data_start = data;
-        const bke::pbvh::MultiresNode &node = nodes[node_index];
-        const Span<int> node_faces = node.faces();
+  stream_vbo_update(
+      attr_vbo,
+      normal_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        int1010102_norm *dst_data = reinterpret_cast<int1010102_norm *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            int1010102_norm *data = dst_data + batch_offsets[i];
+            int1010102_norm *data_start = data;
+            const bke::pbvh::MultiresNode &node = nodes[node_index];
+            const Span<int> node_faces = node.faces();
 
-        for (const int face_idx : node_faces) {
-          const IndexRange face_range = base_faces[face_idx];
-          const int first_subface_idx = face_range.start() * faces_per_corner;
-          const int subfaces_num = face_range.size() * faces_per_corner;
-          const Span<int> sub_faces = corner_verts.slice(first_subface_idx * 4, subfaces_num * 4);
+            for (const int face_idx : node_faces) {
+              const IndexRange face_range = base_faces[face_idx];
+              const int first_subface_idx = face_range.start() * faces_per_corner;
+              const int subfaces_num = face_range.size() * faces_per_corner;
+              const Span<int> sub_faces = corner_verts.slice(first_subface_idx * 4,
+                                                             subfaces_num * 4);
 
-          for (const int i : IndexRange(subfaces_num)) {
-            const int v0 = sub_faces[i * 4 + 0];
-            const int v1 = sub_faces[i * 4 + 1];
-            const int v2 = sub_faces[i * 4 + 2];
-            const int v3 = sub_faces[i * 4 + 3];
+              for (const int j : IndexRange(subfaces_num)) {
+                const int v0 = sub_faces[j * 4 + 0];
+                const int v1 = sub_faces[j * 4 + 1];
+                const int v2 = sub_faces[j * 4 + 2];
+                const int v3 = sub_faces[j * 4 + 3];
 
-            const float3 &p0 = positions[v0];
-            const float3 &p1 = positions[v1];
-            const float3 &p2 = positions[v2];
-            const float3 &p3 = positions[v3];
+                const float3 &p0 = positions[v0];
+                const float3 &p1 = positions[v1];
+                const float3 &p2 = positions[v2];
+                const float3 &p3 = positions[v3];
 
-            const float3 normal = math::normalize(math::cross(p2 - p0, p3 - p1));
-            const short4 packed_normal = normal_float_to_short(normal);
+                const float3 normal = math::normalize(math::cross(p2 - p0, p3 - p1));
+                const int1010102_norm packed_normal = gpu::convert_normal<int1010102_norm>(normal);
 
-            data[0] = packed_normal;
-            data[1] = packed_normal;
-            data[2] = packed_normal;
-            data[3] = packed_normal;
-            data += 4;
+                data[0] = packed_normal;
+                data[1] = packed_normal;
+                data[2] = packed_normal;
+                data[3] = packed_normal;
+                data += 4;
+              }
+            }
+
+            UNUSED_VARS_NDEBUG(data_start);
+            BLI_assert(data == data_start + vbo.sizes[node_index]);
           }
-        }
-
-        UNUSED_VARS_NDEBUG(data_start);
-        BLI_assert(data == data_start + vbo.sizes[node_index]);
-      },
-      exec_mode::grain_size(1));
-
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+        });
+      });
 }
 
 BLI_NOINLINE static void update_masks_multires(const Object &object,
@@ -1703,7 +1658,6 @@ BLI_NOINLINE static void update_masks_multires(const Object &object,
                                                const Buffer &vbo,
                                                const int vert_len,
                                                const IndexMask &node_mask,
-                                               const ScratchOffsets &scratch_offsets,
                                                DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1712,49 +1666,50 @@ BLI_NOINLINE static void update_masks_multires(const Object &object,
   const int faces_per_corner = view.faces_per_corner;
   const Span<int> corner_verts = view.corner_verts;
   const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
+  const Span<float> masks = view.masks;
 
-  if (node_mask.is_empty()) {
-    return;
-  }
+  stream_vbo_update(
+      attr_vbo,
+      mask_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float *dst_data = reinterpret_cast<float *>(dst);
+        if (!masks.is_empty()) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              const bke::pbvh::MultiresNode &node = nodes[node_index];
+              float *data = dst_data + batch_offsets[i];
+              float *data_start = data;
 
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(mask_format(), scratch_offsets.total);
+              for (const int face_idx : node.faces()) {
+                const IndexRange face_range = base_faces[face_idx];
+                const int first_subface_idx = face_range.start() * faces_per_corner;
+                const int subfaces_num = face_range.size() * faces_per_corner;
+                const Span<int> subfaces = corner_verts.slice(first_subface_idx * 4,
+                                                              subfaces_num * 4);
 
-  if (!view.masks.is_empty()) {
-    const Span<float> masks = view.masks;
+                for (const int vert : subfaces) {
+                  *data++ = masks[vert];
+                }
+              }
 
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const bke::pbvh::MultiresNode &node = nodes[node_index];
-          float *data = scratch_vbo->data<float>().data() + scratch_offsets.offsets[scratch_index];
-          float *data_start = data;
-
-          for (const int face_idx : node.faces()) {
-            const IndexRange face_range = base_faces[face_idx];
-            const int first_subface_idx = face_range.start() * faces_per_corner;
-            const int subfaces_num = face_range.size() * faces_per_corner;
-            const Span<int> subfaces = corner_verts.slice(first_subface_idx * 4, subfaces_num * 4);
-
-            for (const int vert : subfaces) {
-              *data++ = masks[vert];
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
             }
-          }
-
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const IndexRange scratch_range = vbo.scratch_range(
-              node_index, scratch_offsets.offsets[scratch_index]);
-          scratch_vbo->data<float>().slice(scratch_range).fill(0.0f);
-        },
-        exec_mode::grain_size(64));
-  }
-
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], 0.0f);
+            }
+          });
+        }
+      });
 }
 
 BLI_NOINLINE static void update_face_sets_multires(const Object &object,
@@ -1763,7 +1718,6 @@ BLI_NOINLINE static void update_face_sets_multires(const Object &object,
                                                    const Buffer &vbo,
                                                    const int vert_len,
                                                    const IndexMask &node_mask,
-                                                   const ScratchOffsets &scratch_offsets,
                                                    DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1773,58 +1727,57 @@ BLI_NOINLINE static void update_face_sets_multires(const Object &object,
   const int faces_per_corner = view.faces_per_corner;
   const int color_default = orig_mesh_data.face_set_default;
   const int color_seed = orig_mesh_data.face_set_seed;
-
-  if (node_mask.is_empty()) {
-    return;
-  }
-
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(face_set_format(),
-                                                          scratch_offsets.total);
   const Span<int> face_sets = view.face_sets;
 
-  if (!face_sets.is_empty()) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const Span<int> node_faces = nodes[node_index].faces();
-          uchar4 *data = scratch_vbo->data<uchar4>().data() +
-                         scratch_offsets.offsets[scratch_index];
-          uchar4 *data_start = data;
-          for (const int face_idx : node_faces) {
-            const IndexRange face_range = base_faces[face_idx];
-            const int first_subface_idx = face_range.first() * faces_per_corner;
-            const int subfaces_num = face_range.size() * faces_per_corner;
+  stream_vbo_update(
+      attr_vbo,
+      face_set_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        uchar4 *dst_data = reinterpret_cast<uchar4 *>(dst);
+        if (!face_sets.is_empty()) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              const Span<int> node_faces = nodes[node_index].faces();
+              uchar4 *data = dst_data + batch_offsets[i];
+              uchar4 *data_start = data;
+              for (const int face_idx : node_faces) {
+                const IndexRange face_range = base_faces[face_idx];
+                const int first_subface_idx = face_range.first() * faces_per_corner;
+                const int subfaces_num = face_range.size() * faces_per_corner;
 
-            for (const int subface_idx : IndexRange(first_subface_idx, subfaces_num)) {
-              uchar4 fset_color(UCHAR_MAX);
-              const int id = face_sets[subface_idx];
-              if (id != color_default) {
-                BKE_paint_face_set_overlay_color_get(id, color_seed, fset_color);
-              }
-              else {
-                fset_color[0] = fset_color[1] = fset_color[2] = UCHAR_MAX;
+                for (const int subface_idx : IndexRange(first_subface_idx, subfaces_num)) {
+                  uchar4 fset_color(UCHAR_MAX);
+                  const int id = face_sets[subface_idx];
+                  if (id != color_default) {
+                    BKE_paint_face_set_overlay_color_get(id, color_seed, fset_color);
+                  }
+                  else {
+                    fset_color[0] = fset_color[1] = fset_color[2] = UCHAR_MAX;
+                  }
+
+                  std::fill_n(data, 4, fset_color);
+                  data += 4;
+                }
               }
 
-              std::fill_n(data, 4, fset_color);
-              data += 4;
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
             }
-          }
-
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const IndexRange scratch_range = vbo.scratch_range(
-              node_index, scratch_offsets.offsets[scratch_index]);
-          scratch_vbo->data<uchar4>().slice(scratch_range).fill(uchar4{UCHAR_MAX});
-        },
-        exec_mode::grain_size(1));
-  }
-
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], uchar4{UCHAR_MAX});
+            }
+          });
+        }
+      });
 }
 
 static void update_colors_multires(const Object &object,
@@ -1833,49 +1786,46 @@ static void update_colors_multires(const Object &object,
                                    const Buffer &vbo,
                                    const int vert_len,
                                    const IndexMask &node_mask,
-                                   const ScratchOffsets &scratch_offsets,
                                    DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
   const Mesh &base_mesh = *id_cast<const Mesh *>(object.data);
   const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
   const MultiresDrawView view = MultiresDrawView::get(object, pbvh);
+  const GPUVertFormat format = attribute_format(
+      orig_mesh_data, base_mesh.active_color_attribute, bke::AttrType::ColorFloat);
 
-  if (node_mask.is_empty()) {
-    return;
-  }
-
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(
-      attribute_format(
-          orig_mesh_data, base_mesh.active_color_attribute, bke::AttrType::ColorFloat),
-      scratch_offsets.total);
-
-  if (view.colors.is_empty()) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const IndexRange scratch_range = vbo.scratch_range(
-              node_index, scratch_offsets.offsets[scratch_index]);
-          scratch_vbo->data<float4>().slice(scratch_range).fill(float4(1.0f));
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const IndexRange scratch_range = vbo.scratch_range(
-              node_index, scratch_offsets.offsets[scratch_index]);
-          extract_data_vert_multires<float4>(view.faces_per_corner,
-                                             view.corner_verts,
-                                             view.base_topo,
-                                             view.colors,
-                                             nodes[node_index],
-                                             *scratch_vbo,
-                                             scratch_range);
-        },
-        exec_mode::grain_size(1));
-  }
-
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+  stream_vbo_update(
+      attr_vbo,
+      format,
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float4 *dst_data = reinterpret_cast<float4 *>(dst);
+        if (view.colors.is_empty()) {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], float4(1.0f));
+            }
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              extract_data_vert_multires<float4>(
+                  view.faces_per_corner,
+                  view.corner_verts,
+                  view.base_topo,
+                  view.colors,
+                  nodes[node_index],
+                  MutableSpan<float4>(dst_data + batch_offsets[i], vbo.sizes[node_index]));
+            }
+          });
+        }
+      });
 }
 
 static void update_uvs_multires(const Object &object,
@@ -1884,7 +1834,6 @@ static void update_uvs_multires(const Object &object,
                                 const Buffer &vbo,
                                 const int vert_len,
                                 const IndexMask &node_mask,
-                                const ScratchOffsets &scratch_offsets,
                                 const StringRef name,
                                 DrawCacheImpl::AttributeData &attr_vbo)
 {
@@ -1897,62 +1846,54 @@ static void update_uvs_multires(const Object &object,
     return;
   }
 
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(
-      attribute_format(orig_mesh_data, name, bke::AttrType::Float2), scratch_offsets.total);
-
+  const GPUVertFormat format = attribute_format(orig_mesh_data, name, bke::AttrType::Float2);
   const VArraySpan<float2> base_uvs = *orig_mesh_data.attributes.lookup<float2>(
       name, bke::AttrDomain::Corner);
 
-  if (base_uvs.is_empty()) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const IndexRange scratch_range = vbo.scratch_range(
-              node_index, scratch_offsets.offsets[scratch_index]);
-          scratch_vbo->data<float2>().slice(scratch_range).fill(float2(0.0f));
-        },
-        exec_mode::grain_size(1));
-    finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
-    return;
-  }
-
-  const int lvl = view.level;
   Array<float2> uv_storage;
-  const Span<float2> uvs = bke::multiresolution::uv::calc_smooth_uvs(
-      base_mesh, base_uvs, lvl, uv_storage);
-
-  if (uvs.is_empty()) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const IndexRange scratch_range = vbo.scratch_range(
-              node_index, scratch_offsets.offsets[scratch_index]);
-          scratch_vbo->data<float2>().slice(scratch_range).fill(float2(0.0f));
-        },
-        exec_mode::grain_size(1));
-    finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
-    return;
-  }
+  const Span<float2> uvs = base_uvs.is_empty() ? Span<float2>() :
+                                                 bke::multiresolution::uv::calc_smooth_uvs(
+                                                     base_mesh, base_uvs, view.level, uv_storage);
 
   const OffsetIndices<int> base_faces = view.base_topo.faces;
   const int faces_per_corner = view.faces_per_corner;
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        float2 *data = scratch_vbo->data<float2>().data() + scratch_offsets.offsets[scratch_index];
-        float2 *data_start = data;
-        for (const int face_idx : nodes[node_index].faces()) {
-          const IndexRange face_range = base_faces[face_idx];
-          const int first_subface_idx = face_range.start() * faces_per_corner;
-          const int subfaces_num = face_range.size() * faces_per_corner;
-          const Span<float2> src = uvs.slice(first_subface_idx * 4, subfaces_num * 4);
-          std::copy_n(src.data(), src.size(), data);
-          data += src.size();
+  stream_vbo_update(
+      attr_vbo,
+      format,
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float2 *dst_data = reinterpret_cast<float2 *>(dst);
+        if (uvs.is_empty()) {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], float2(0.0f));
+            }
+          });
         }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              float2 *data = dst_data + batch_offsets[i];
+              float2 *data_start = data;
+              for (const int face_idx : nodes[node_index].faces()) {
+                const IndexRange face_range = base_faces[face_idx];
+                const int first_subface_idx = face_range.start() * faces_per_corner;
+                const int subfaces_num = face_range.size() * faces_per_corner;
+                const Span<float2> src = uvs.slice(first_subface_idx * 4, subfaces_num * 4);
+                std::copy_n(src.data(), src.size(), data);
+                data += src.size();
+              }
 
-        UNUSED_VARS_NDEBUG(data_start);
-        BLI_assert(data == data_start + vbo.sizes[node_index]);
-      },
-      exec_mode::grain_size(1));
-
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
+            }
+          });
+        }
+      });
 }
 
 static void update_generic_attribute_multires(const Object &object,
@@ -1962,7 +1903,6 @@ static void update_generic_attribute_multires(const Object &object,
                                               const int vert_len,
                                               const StringRef name,
                                               const IndexMask &node_mask,
-                                              const ScratchOffsets &scratch_offsets,
                                               DrawCacheImpl::AttributeData &attr_vbo)
 {
   const bke::GAttributeReader attr = orig_mesh_data.attributes.lookup(name);
@@ -1971,12 +1911,10 @@ static void update_generic_attribute_multires(const Object &object,
   }
   const bke::AttrType data_type = bke::cpp_type_to_attribute_type(attr.varray.type());
   if (attr.domain == bke::AttrDomain::Corner && data_type == bke::AttrType::Float2) {
-    update_uvs_multires(
-        object, pbvh, orig_mesh_data, vbo, vert_len, node_mask, scratch_offsets, name, attr_vbo);
+    update_uvs_multires(object, pbvh, orig_mesh_data, vbo, vert_len, node_mask, name, attr_vbo);
     return;
   }
-  update_colors_multires(
-      object, pbvh, orig_mesh_data, vbo, vert_len, node_mask, scratch_offsets, attr_vbo);
+  update_colors_multires(object, pbvh, orig_mesh_data, vbo, vert_len, node_mask, attr_vbo);
 }
 
 BLI_NOINLINE static void update_positions_grids(const Object &object,
@@ -1984,7 +1922,6 @@ BLI_NOINLINE static void update_positions_grids(const Object &object,
                                                 const int vert_len,
                                                 const BitSpan use_flat_layout,
                                                 const IndexMask &node_mask,
-                                                const ScratchOffsets &scratch_offsets,
                                                 DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -1993,45 +1930,51 @@ BLI_NOINLINE static void update_positions_grids(const Object &object,
   const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
   const Span<float3> positions = subdiv_ccg.positions;
   const CCGKey key = BKE_subdiv_ccg_key_top_level(subdiv_ccg);
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(position_format(),
-                                                          scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        float3 *data = scratch_vbo->data<float3>().data() + scratch_offsets.offsets[scratch_index];
-        float3 *data_start = data;
-        if (use_flat_layout[node_index]) {
-          const int grid_size_1 = key.grid_size - 1;
-          for (const int grid : nodes[node_index].grids()) {
-            const Span<float3> grid_positions = positions.slice(bke::ccg::grid_range(key, grid));
-            for (int y = 0; y < grid_size_1; y++) {
-              for (int x = 0; x < grid_size_1; x++) {
-                *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y)];
-                data++;
-                *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y)];
-                data++;
-                *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y + 1)];
-                data++;
-                *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y + 1)];
-                data++;
+  stream_vbo_update(
+      attr_vbo,
+      position_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float3 *dst_data = reinterpret_cast<float3 *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            float3 *data = dst_data + batch_offsets[i];
+            float3 *data_start = data;
+            if (use_flat_layout[node_index]) {
+              const int grid_size_1 = key.grid_size - 1;
+              for (const int grid : nodes[node_index].grids()) {
+                const Span<float3> grid_positions = positions.slice(
+                    bke::ccg::grid_range(key, grid));
+                for (int y = 0; y < grid_size_1; y++) {
+                  for (int x = 0; x < grid_size_1; x++) {
+                    *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y)];
+                    data++;
+                    *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y)];
+                    data++;
+                    *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y + 1)];
+                    data++;
+                    *data = grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y + 1)];
+                    data++;
+                  }
+                }
               }
             }
+            else {
+              for (const int grid : nodes[node_index].grids()) {
+                const Span<float3> grid_positions = positions.slice(
+                    bke::ccg::grid_range(key, grid));
+                std::copy_n(grid_positions.data(), grid_positions.size(), data);
+                data += grid_positions.size();
+              }
+            }
+            UNUSED_VARS_NDEBUG(data_start);
+            BLI_assert(data == data_start + vbo.sizes[node_index]);
           }
-        }
-        else {
-          for (const int grid : nodes[node_index].grids()) {
-            const Span<float3> grid_positions = positions.slice(bke::ccg::grid_range(key, grid));
-            std::copy_n(grid_positions.data(), grid_positions.size(), data);
-            data += grid_positions.size();
-          }
-        }
-        UNUSED_VARS_NDEBUG(data_start);
-        BLI_assert(data == data_start + vbo.sizes[node_index]);
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+        });
+      });
 }
 
 BLI_NOINLINE static void update_normals_grids(const Object &object,
@@ -2040,7 +1983,6 @@ BLI_NOINLINE static void update_normals_grids(const Object &object,
                                               const int vert_len,
                                               const BitSpan use_flat_layout,
                                               const IndexMask &node_mask,
-                                              const ScratchOffsets &scratch_offsets,
                                               DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -2053,61 +1995,68 @@ BLI_NOINLINE static void update_normals_grids(const Object &object,
   const Span<int> grid_to_face_map = subdiv_ccg.grid_to_face_map;
   const bke::AttributeAccessor attributes = orig_mesh_data.attributes;
   const VArraySpan sharp_faces = *attributes.lookup<bool>("sharp_face", bke::AttrDomain::Face);
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(normal_format(), scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        short4 *data = scratch_vbo->data<short4>().data() + scratch_offsets.offsets[scratch_index];
-        short4 *data_start = data;
+  stream_vbo_update(
+      attr_vbo,
+      normal_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        int1010102_norm *dst_data = reinterpret_cast<int1010102_norm *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            int1010102_norm *data = dst_data + batch_offsets[i];
+            int1010102_norm *data_start = data;
 
-        if (use_flat_layout[node_index]) {
-          const int grid_size_1 = key.grid_size - 1;
-          for (const int grid : nodes[node_index].grids()) {
-            const Span<float3> grid_positions = positions.slice(bke::ccg::grid_range(key, grid));
-            const Span<float3> grid_normals = normals.slice(bke::ccg::grid_range(key, grid));
-            if (!sharp_faces.is_empty() && sharp_faces[grid_to_face_map[grid]]) {
-              for (int y = 0; y < grid_size_1; y++) {
-                for (int x = 0; x < grid_size_1; x++) {
-                  float3 no;
-                  normal_quad_v3(no,
-                                 grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y + 1)],
-                                 grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y + 1)],
-                                 grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y)],
-                                 grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y)]);
-                  std::fill_n(data, 4, normal_float_to_short(no));
-                  data += 4;
+            if (use_flat_layout[node_index]) {
+              const int grid_size_1 = key.grid_size - 1;
+              for (const int grid : nodes[node_index].grids()) {
+                const Span<float3> grid_positions = positions.slice(
+                    bke::ccg::grid_range(key, grid));
+                const Span<float3> grid_normals = normals.slice(bke::ccg::grid_range(key, grid));
+                if (!sharp_faces.is_empty() && sharp_faces[grid_to_face_map[grid]]) {
+                  for (int y = 0; y < grid_size_1; y++) {
+                    for (int x = 0; x < grid_size_1; x++) {
+                      float3 no;
+                      normal_quad_v3(
+                          no,
+                          grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y + 1)],
+                          grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y + 1)],
+                          grid_positions[CCG_grid_xy_to_index(key.grid_size, x + 1, y)],
+                          grid_positions[CCG_grid_xy_to_index(key.grid_size, x, y)]);
+                      std::fill_n(data, 4, gpu::convert_normal<int1010102_norm>(no));
+                      data += 4;
+                    }
+                  }
+                }
+                else {
+                  for (int y = 0; y < grid_size_1; y++) {
+                    for (int x = 0; x < grid_size_1; x++) {
+                      std::fill_n(data,
+                                  4,
+                                  gpu::convert_normal<int1010102_norm>(
+                                      grid_normals[CCG_grid_xy_to_index(key.grid_size, x, y)]));
+                      data += 4;
+                    }
+                  }
                 }
               }
             }
             else {
-              for (int y = 0; y < grid_size_1; y++) {
-                for (int x = 0; x < grid_size_1; x++) {
-                  std::fill_n(data,
-                              4,
-                              normal_float_to_short(
-                                  grid_normals[CCG_grid_xy_to_index(key.grid_size, x, y)]));
-                  data += 4;
+              /* The non-flat VBO layout does not support sharp faces. */
+              for (const int grid : nodes[node_index].grids()) {
+                for (const float3 &normal : normals.slice(bke::ccg::grid_range(key, grid))) {
+                  *data = gpu::convert_normal<int1010102_norm>(normal);
+                  data++;
                 }
               }
             }
+            UNUSED_VARS_NDEBUG(data_start);
+            BLI_assert(data == data_start + vbo.sizes[node_index]);
           }
-        }
-        else {
-          /* The non-flat VBO layout does not support sharp faces. */
-          for (const int grid : nodes[node_index].grids()) {
-            for (const float3 &normal : normals.slice(bke::ccg::grid_range(key, grid))) {
-              *data = normal_float_to_short(normal);
-              data++;
-            }
-          }
-        }
-        UNUSED_VARS_NDEBUG(data_start);
-        BLI_assert(data == data_start + vbo.sizes[node_index]);
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+        });
+      });
 }
 
 BLI_NOINLINE static void update_masks_grids(const Object &object,
@@ -2115,7 +2064,6 @@ BLI_NOINLINE static void update_masks_grids(const Object &object,
                                             const int vert_len,
                                             const BitSpan use_flat_layout,
                                             const IndexMask &node_mask,
-                                            const ScratchOffsets &scratch_offsets,
                                             DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -2124,56 +2072,59 @@ BLI_NOINLINE static void update_masks_grids(const Object &object,
   const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
   const CCGKey key = BKE_subdiv_ccg_key_top_level(subdiv_ccg);
   const Span<float> masks = subdiv_ccg.masks;
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(mask_format(), scratch_offsets.total);
-  if (!masks.is_empty()) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          float *data = scratch_vbo->data<float>().data() + scratch_offsets.offsets[scratch_index];
-          float *data_start = data;
-          if (use_flat_layout[node_index]) {
-            const int grid_size_1 = key.grid_size - 1;
-            for (const int grid : nodes[node_index].grids()) {
-              const Span<float> grid_masks = masks.slice(bke::ccg::grid_range(key, grid));
-              for (int y = 0; y < grid_size_1; y++) {
-                for (int x = 0; x < grid_size_1; x++) {
-                  *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x, y)];
-                  data++;
-                  *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x + 1, y)];
-                  data++;
-                  *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x + 1, y + 1)];
-                  data++;
-                  *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x, y + 1)];
-                  data++;
+  stream_vbo_update(
+      attr_vbo,
+      mask_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float *dst_data = reinterpret_cast<float *>(dst);
+        if (!masks.is_empty()) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              float *data = dst_data + batch_offsets[i];
+              float *data_start = data;
+              if (use_flat_layout[node_index]) {
+                const int grid_size_1 = key.grid_size - 1;
+                for (const int grid : nodes[node_index].grids()) {
+                  const Span<float> grid_masks = masks.slice(bke::ccg::grid_range(key, grid));
+                  for (int y = 0; y < grid_size_1; y++) {
+                    for (int x = 0; x < grid_size_1; x++) {
+                      *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x, y)];
+                      data++;
+                      *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x + 1, y)];
+                      data++;
+                      *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x + 1, y + 1)];
+                      data++;
+                      *data = grid_masks[CCG_grid_xy_to_index(key.grid_size, x, y + 1)];
+                      data++;
+                    }
+                  }
                 }
               }
+              else {
+                for (const int grid : nodes[node_index].grids()) {
+                  const Span<float> grid_masks = masks.slice(bke::ccg::grid_range(key, grid));
+                  std::copy_n(grid_masks.data(), grid_masks.size(), data);
+                  data += grid_masks.size();
+                }
+              }
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
             }
-          }
-          else {
-            for (const int grid : nodes[node_index].grids()) {
-              const Span<float> grid_masks = masks.slice(bke::ccg::grid_range(key, grid));
-              std::copy_n(grid_masks.data(), grid_masks.size(), data);
-              data += grid_masks.size();
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], 0.0f);
             }
-          }
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          scratch_vbo->data<float>()
-              .slice(scratch_offsets.offsets[scratch_index],
-                     vbo.acquired[node_index] ? vbo.sizes[node_index] : 0)
-              .fill(0.0f);
-        },
-        exec_mode::grain_size(64));
-  }
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+          });
+        }
+      });
 }
 
 BLI_NOINLINE static void update_face_sets_grids(const Object &object,
@@ -2182,7 +2133,6 @@ BLI_NOINLINE static void update_face_sets_grids(const Object &object,
                                                 const int vert_len,
                                                 const BitSpan use_flat_layout,
                                                 const IndexMask &node_mask,
-                                                const ScratchOffsets &scratch_offsets,
                                                 DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -2194,49 +2144,49 @@ BLI_NOINLINE static void update_face_sets_grids(const Object &object,
   const int color_seed = orig_mesh_data.face_set_seed;
   const Span<int> grid_to_face_map = subdiv_ccg.grid_to_face_map;
   const bke::AttributeAccessor attributes = orig_mesh_data.attributes;
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(face_set_format(),
-                                                          scratch_offsets.total);
-  if (const VArray<int> face_sets = *attributes.lookup<int>(".sculpt_face_set",
-                                                            bke::AttrDomain::Face))
-  {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const Span<int> grids = nodes[node_index].grids();
-          const int verts_per_grid = use_flat_layout[node_index] ?
-                                         square_i(key.grid_size - 1) * 4 :
-                                         square_i(key.grid_size);
-          uchar4 *data = scratch_vbo->data<uchar4>().data() +
-                         scratch_offsets.offsets[scratch_index];
-          uchar4 *data_start = data;
-          for (const int j : grids.index_range()) {
-            uchar4 color{UCHAR_MAX};
-            const int fset = face_sets[grid_to_face_map[grids[j]]];
-            if (fset != color_default) {
-              BKE_paint_face_set_overlay_color_get(fset, color_seed, color);
-            }
+  const VArray<int> face_sets = *attributes.lookup<int>(".sculpt_face_set", bke::AttrDomain::Face);
+  stream_vbo_update(
+      attr_vbo,
+      face_set_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        uchar4 *dst_data = reinterpret_cast<uchar4 *>(dst);
+        if (face_sets) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              const Span<int> grids = nodes[node_index].grids();
+              const int verts_per_grid = use_flat_layout[node_index] ?
+                                             square_i(key.grid_size - 1) * 4 :
+                                             square_i(key.grid_size);
+              uchar4 *data = dst_data + batch_offsets[i];
+              uchar4 *data_start = data;
+              for (const int j : grids.index_range()) {
+                uchar4 color{UCHAR_MAX};
+                const int fset = face_sets[grid_to_face_map[grids[j]]];
+                if (fset != color_default) {
+                  BKE_paint_face_set_overlay_color_get(fset, color_seed, color);
+                }
 
-            std::fill_n(data, verts_per_grid, color);
-            data += verts_per_grid;
-          }
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          scratch_vbo->data<uchar4>()
-              .slice(scratch_offsets.offsets[scratch_index],
-                     vbo.acquired[node_index] ? vbo.sizes[node_index] : 0)
-              .fill(uchar4{UCHAR_MAX});
-        },
-        exec_mode::grain_size(1));
-  }
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+                std::fill_n(data, verts_per_grid, color);
+                data += verts_per_grid;
+              }
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
+            }
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], uchar4{UCHAR_MAX});
+            }
+          });
+        }
+      });
 }
 
 static void calc_quad_uv(const SubdivCCG &subdiv_ccg,
@@ -2457,35 +2407,35 @@ BLI_NOINLINE static void fill_uvs_grids(const Object &object,
                                         const OrigMeshData &orig_mesh_data,
                                         const Buffer &vbo,
                                         const BitSpan use_flat_layout,
-                                        const IndexMask &node_mask,
+                                        const Span<int> batch_nodes,
+                                        const Span<int64_t> batch_offsets,
                                         const StringRef name,
-                                        const ScratchOffsets &scratch_offsets,
-                                        const gpu::VertBufPtr &scratch_vbo)
+                                        float2 *dst_data)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Span<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
   const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        float2 *data = scratch_vbo->data<float2>().data() + scratch_offsets.offsets[scratch_index];
-
-        const int uv_channel = orig_mesh_data.uv_map_names.index_of_try(name);
-        if (uv_channel == -1) [[unlikely]] {
-          BLI_assert_msg(uv_channel != -1,
-                         "Unable to find appropriate FVar channel for given UV map");
-          const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-          std::fill_n(data, dst_len, float2(0));
-        }
-        else {
-          calc_node_uvs(subdiv_ccg,
-                        uv_channel,
-                        nodes[node_index],
-                        use_flat_layout[node_index],
-                        {data, vbo.acquired[node_index] ? vbo.sizes[node_index] : 0});
-        }
-      },
-      exec_mode::grain_size(1));
+  const int uv_channel = orig_mesh_data.uv_map_names.index_of_try(name);
+  threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+    for (const int i : range) {
+      const int node_index = batch_nodes[i];
+      float2 *data = dst_data + batch_offsets[i];
+      const int64_t dst_len = vbo.sizes[node_index];
+      if (uv_channel == -1) [[unlikely]] {
+        BLI_assert_msg(uv_channel != -1,
+                       "Unable to find appropriate FVar channel for given UV map");
+        std::fill_n(data, dst_len, float2(0));
+      }
+      else {
+        calc_node_uvs(subdiv_ccg,
+                      uv_channel,
+                      nodes[node_index],
+                      use_flat_layout[node_index],
+                      {data, dst_len});
+      }
+    }
+  });
 }
 
 static float4 quad_weights_from_grid(const int corner,
@@ -2663,44 +2613,41 @@ static void interpolate_vert_data_for_standard_layout(
 }
 
 BLI_NOINLINE static void calc_generic_vert_attribute_grids(const Object &object,
-                                                           const OrigMeshData &orig_mesh_data,
+                                                           const GVArraySpan &attr,
                                                            const Buffer &vbo,
                                                            const BitSpan use_flat_layout,
-                                                           const IndexMask &node_mask,
-                                                           const StringRef name,
-                                                           const ScratchOffsets &scratch_offsets,
-                                                           const gpu::VertBufPtr &scratch_vbo)
+                                                           const Span<int> batch_nodes,
+                                                           const Span<int64_t> batch_offsets,
+                                                           uchar *dst_bytes)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Span<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
   const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
-  const bke::AttributeAccessor attributes = orig_mesh_data.attributes;
-  const GVArraySpan attr = *attributes.lookup(name);
-
   const Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(object);
   const Span<int> corner_verts = mesh.corner_verts();
 
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        bke::attribute_math::to_static_type(attr.type(), [&]<typename T>() {
-          if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
-            const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-            MutableSpan<typename AttributeConverter<T>::VBOType> dst =
-                scratch_vbo->data<typename AttributeConverter<T>::VBOType>().slice(
-                    scratch_offsets.offsets[scratch_index], dst_len);
-            if (use_flat_layout[node_index]) {
-              interpolate_vert_data_for_flat_layout<T>(
-                  subdiv_ccg, corner_verts, nodes[node_index].grids(), attr.typed<T>(), dst);
-            }
-            else {
-              interpolate_vert_data_for_standard_layout<T>(
-                  subdiv_ccg, corner_verts, nodes[node_index].grids(), attr.typed<T>(), dst);
-            }
+  bke::attribute_math::to_static_type(attr.type(), [&]<typename T>() {
+    if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
+      using VBOType = typename AttributeConverter<T>::VBOType;
+      VBOType *dst_data = reinterpret_cast<VBOType *>(dst_bytes);
+      const Span<T> src = attr.typed<T>();
+      threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+        for (const int i : range) {
+          const int node_index = batch_nodes[i];
+          MutableSpan<VBOType> dst(dst_data + batch_offsets[i], vbo.sizes[node_index]);
+          if (use_flat_layout[node_index]) {
+            interpolate_vert_data_for_flat_layout<T>(
+                subdiv_ccg, corner_verts, nodes[node_index].grids(), src, dst);
           }
-        });
-      },
-      exec_mode::grain_size(1));
+          else {
+            interpolate_vert_data_for_standard_layout<T>(
+                subdiv_ccg, corner_verts, nodes[node_index].grids(), src, dst);
+          }
+        }
+      });
+    }
+  });
 }
 
 template<typename T>
@@ -2849,41 +2796,39 @@ static void interpolate_corner_data_for_standard_layout(
 }
 
 BLI_NOINLINE static void calc_generic_corner_attribute_grids(const Object &object,
-                                                             const OrigMeshData &orig_mesh_data,
+                                                             const GVArraySpan &attr,
                                                              const Buffer &vbo,
                                                              const BitSpan use_flat_layout,
-                                                             const IndexMask &node_mask,
-                                                             const StringRef name,
-                                                             const ScratchOffsets &scratch_offsets,
-                                                             const gpu::VertBufPtr &scratch_vbo)
+                                                             const Span<int> batch_nodes,
+                                                             const Span<int64_t> batch_offsets,
+                                                             uchar *dst_bytes)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Span<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
   const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
-  const bke::AttributeAccessor attributes = orig_mesh_data.attributes;
-  const GVArraySpan attr = *attributes.lookup(name);
 
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        bke::attribute_math::to_static_type(attr.type(), [&]<typename T>() {
-          if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
-            const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-            MutableSpan<typename AttributeConverter<T>::VBOType> dst =
-                scratch_vbo->data<typename AttributeConverter<T>::VBOType>().slice(
-                    scratch_offsets.offsets[scratch_index], dst_len);
-            if (use_flat_layout[node_index]) {
-              interpolate_corner_data_for_flat_layout<T>(
-                  subdiv_ccg, nodes[node_index].grids(), attr.typed<T>(), dst);
-            }
-            else {
-              interpolate_corner_data_for_standard_layout<T>(
-                  subdiv_ccg, nodes[node_index].grids(), attr.typed<T>(), dst);
-            }
+  bke::attribute_math::to_static_type(attr.type(), [&]<typename T>() {
+    if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
+      using VBOType = typename AttributeConverter<T>::VBOType;
+      VBOType *dst_data = reinterpret_cast<VBOType *>(dst_bytes);
+      const Span<T> src = attr.typed<T>();
+      threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+        for (const int i : range) {
+          const int node_index = batch_nodes[i];
+          MutableSpan<VBOType> dst(dst_data + batch_offsets[i], vbo.sizes[node_index]);
+          if (use_flat_layout[node_index]) {
+            interpolate_corner_data_for_flat_layout<T>(
+                subdiv_ccg, nodes[node_index].grids(), src, dst);
           }
-        });
-      },
-      exec_mode::grain_size(1));
+          else {
+            interpolate_corner_data_for_standard_layout<T>(
+                subdiv_ccg, nodes[node_index].grids(), src, dst);
+          }
+        }
+      });
+    }
+  });
 }
 
 template<typename T>
@@ -2908,38 +2853,33 @@ static void fill_face_data_grids(const SubdivCCG &subdiv_ccg,
 }
 
 BLI_NOINLINE static void fill_generic_face_attribute_grids(const Object &object,
-                                                           const OrigMeshData &orig_mesh_data,
+                                                           const GVArraySpan &attr,
                                                            const Buffer &vbo,
                                                            const BitSpan use_flat_layout,
-                                                           const IndexMask &node_mask,
-                                                           const StringRef name,
-                                                           const ScratchOffsets &scratch_offsets,
-                                                           const gpu::VertBufPtr &scratch_vbo)
+                                                           const Span<int> batch_nodes,
+                                                           const Span<int64_t> batch_offsets,
+                                                           uchar *dst_bytes)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Span<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
   const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
-  const bke::AttributeAccessor attributes = orig_mesh_data.attributes;
-  const GVArraySpan attr = *attributes.lookup(name);
 
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        bke::attribute_math::to_static_type(attr.type(), [&]<typename T>() {
-          if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
-            const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-            MutableSpan<typename AttributeConverter<T>::VBOType> dst =
-                scratch_vbo->data<typename AttributeConverter<T>::VBOType>().slice(
-                    scratch_offsets.offsets[scratch_index], dst_len);
-            fill_face_data_grids<T>(subdiv_ccg,
-                                    use_flat_layout[node_index],
-                                    nodes[node_index].grids(),
-                                    attr.typed<T>(),
-                                    dst);
-          }
-        });
-      },
-      exec_mode::grain_size(1));
+  bke::attribute_math::to_static_type(attr.type(), [&]<typename T>() {
+    if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
+      using VBOType = typename AttributeConverter<T>::VBOType;
+      VBOType *dst_data = reinterpret_cast<VBOType *>(dst_bytes);
+      const Span<T> src = attr.typed<T>();
+      threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+        for (const int i : range) {
+          const int node_index = batch_nodes[i];
+          MutableSpan<VBOType> dst(dst_data + batch_offsets[i], vbo.sizes[node_index]);
+          fill_face_data_grids<T>(
+              subdiv_ccg, use_flat_layout[node_index], nodes[node_index].grids(), src, dst);
+        }
+      });
+    }
+  });
 }
 
 BLI_NOINLINE static void update_generic_attribute_grids(const Object &object,
@@ -2949,7 +2889,6 @@ BLI_NOINLINE static void update_generic_attribute_grids(const Object &object,
                                                         const StringRef name,
                                                         const BitSpan use_flat_layout,
                                                         const IndexMask &node_mask,
-                                                        const ScratchOffsets &scratch_offsets,
                                                         DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -2968,157 +2907,155 @@ BLI_NOINLINE static void update_generic_attribute_grids(const Object &object,
   if (node_mask.is_empty()) {
     return;
   }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(format, scratch_offsets.total);
 
-  if (!attr) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-          scratch_vbo->data<float3>()
-              .slice(scratch_offsets.offsets[scratch_index], dst_len)
-              .fill(float3(0.0f));
-        },
-        exec_mode::grain_size(1));
+  GVArraySpan attr_span;
+  if (attr && !is_uvs) {
+    attr_span = GVArraySpan(attr.varray);
   }
-  else if (is_uvs) {
-    fill_uvs_grids(object,
-                   orig_mesh_data,
-                   vbo,
-                   use_flat_layout,
-                   node_mask,
-                   name,
-                   scratch_offsets,
-                   scratch_vbo);
-  }
-  else {
-    switch (attr.domain) {
-      case bke::AttrDomain::Point:
-        calc_generic_vert_attribute_grids(object,
-                                          orig_mesh_data,
-                                          vbo,
-                                          use_flat_layout,
-                                          node_mask,
-                                          name,
-                                          scratch_offsets,
-                                          scratch_vbo);
-        break;
-      case bke::AttrDomain::Corner:
-        calc_generic_corner_attribute_grids(object,
-                                            orig_mesh_data,
-                                            vbo,
-                                            use_flat_layout,
-                                            node_mask,
-                                            name,
-                                            scratch_offsets,
-                                            scratch_vbo);
-        break;
-      case bke::AttrDomain::Face:
-        fill_generic_face_attribute_grids(object,
-                                          orig_mesh_data,
-                                          vbo,
-                                          use_flat_layout,
-                                          node_mask,
-                                          name,
-                                          scratch_offsets,
-                                          scratch_vbo);
-        break;
-      default:
-        BLI_assert_unreachable();
-    }
-  }
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+
+  stream_vbo_update(
+      attr_vbo,
+      format,
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        if (!attr) {
+          float3 *dst_data = reinterpret_cast<float3 *>(dst);
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], float3(0.0f));
+            }
+          });
+        }
+        else if (is_uvs) {
+          fill_uvs_grids(object,
+                         orig_mesh_data,
+                         vbo,
+                         use_flat_layout,
+                         batch_nodes,
+                         batch_offsets,
+                         name,
+                         reinterpret_cast<float2 *>(dst));
+        }
+        else {
+          switch (attr.domain) {
+            case bke::AttrDomain::Point:
+              calc_generic_vert_attribute_grids(
+                  object, attr_span, vbo, use_flat_layout, batch_nodes, batch_offsets, dst);
+              break;
+            case bke::AttrDomain::Corner:
+              calc_generic_corner_attribute_grids(
+                  object, attr_span, vbo, use_flat_layout, batch_nodes, batch_offsets, dst);
+              break;
+            case bke::AttrDomain::Face:
+              fill_generic_face_attribute_grids(
+                  object, attr_span, vbo, use_flat_layout, batch_nodes, batch_offsets, dst);
+              break;
+            default:
+              BLI_assert_unreachable();
+          }
+        }
+      });
 }
 
 BLI_NOINLINE static void update_positions_bmesh(const Object &object,
                                                 const Buffer &vbo,
                                                 const int vert_len,
                                                 const IndexMask &node_mask,
-                                                const ScratchOffsets &scratch_offsets,
                                                 DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Span<bke::pbvh::BMeshNode> nodes = pbvh.nodes<bke::pbvh::BMeshNode>();
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(position_format(),
-                                                          scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        float3 *data = scratch_vbo->data<float3>().data() + scratch_offsets.offsets[scratch_index];
-        float3 *data_start = data;
-        for (const BMFace *face :
-             BKE_pbvh_bmesh_node_faces(&const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
-        {
-          if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
-            continue;
+  stream_vbo_update(
+      attr_vbo,
+      position_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float3 *dst_data = reinterpret_cast<float3 *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            float3 *data = dst_data + batch_offsets[i];
+            float3 *data_start = data;
+            for (const BMFace *face :
+                 BKE_pbvh_bmesh_node_faces(&const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
+            {
+              if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
+                continue;
+              }
+              const BMLoop *l = face->l_first;
+              *data = l->prev->v->co;
+              data++;
+              *data = l->v->co;
+              data++;
+              *data = l->next->v->co;
+              data++;
+            }
+            UNUSED_VARS_NDEBUG(data_start);
+            BLI_assert(data == data_start + vbo.sizes[node_index]);
           }
-          const BMLoop *l = face->l_first;
-          *data = l->prev->v->co;
-          data++;
-          *data = l->v->co;
-          data++;
-          *data = l->next->v->co;
-          data++;
-        }
-        UNUSED_VARS_NDEBUG(data_start);
-        BLI_assert(data == data_start + vbo.sizes[node_index]);
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+        });
+      });
 }
 
 BLI_NOINLINE static void update_normals_bmesh(const Object &object,
                                               const Buffer &vbo,
                                               const int vert_len,
                                               const IndexMask &node_mask,
-                                              const ScratchOffsets &scratch_offsets,
                                               DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Span<bke::pbvh::BMeshNode> nodes = pbvh.nodes<bke::pbvh::BMeshNode>();
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(normal_format(), scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        short4 *data = scratch_vbo->data<short4>().data() + scratch_offsets.offsets[scratch_index];
-        short4 *data_start = data;
-        for (const BMFace *face :
-             BKE_pbvh_bmesh_node_faces(&const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
-        {
-          if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
-            continue;
+  stream_vbo_update(
+      attr_vbo,
+      normal_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        int1010102_norm *dst_data = reinterpret_cast<int1010102_norm *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            int1010102_norm *data = dst_data + batch_offsets[i];
+            int1010102_norm *data_start = data;
+            for (const BMFace *face :
+                 BKE_pbvh_bmesh_node_faces(&const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
+            {
+              if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
+                continue;
+              }
+              if (BM_elem_flag_test(face, BM_ELEM_SMOOTH)) {
+                const BMLoop *l = face->l_first;
+                *data = gpu::convert_normal<int1010102_norm>(l->prev->v->no);
+                data++;
+                *data = gpu::convert_normal<int1010102_norm>(l->v->no);
+                data++;
+                *data = gpu::convert_normal<int1010102_norm>(l->next->v->no);
+                data++;
+              }
+              else {
+                std::fill_n(data, 3, gpu::convert_normal<int1010102_norm>(face->no));
+                data += 3;
+              }
+            }
+            UNUSED_VARS_NDEBUG(data_start);
+            BLI_assert(data == data_start + vbo.sizes[node_index]);
           }
-          if (BM_elem_flag_test(face, BM_ELEM_SMOOTH)) {
-            const BMLoop *l = face->l_first;
-            *data = normal_float_to_short(l->prev->v->no);
-            data++;
-            *data = normal_float_to_short(l->v->no);
-            data++;
-            *data = normal_float_to_short(l->next->v->no);
-            data++;
-          }
-          else {
-            std::fill_n(data, 3, normal_float_to_short(face->no));
-            data += 3;
-          }
-        }
-        UNUSED_VARS_NDEBUG(data_start);
-        BLI_assert(data == data_start + vbo.sizes[node_index]);
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+        });
+      });
 }
 
 BLI_NOINLINE static void update_masks_bmesh(const Object &object,
                                             const Buffer &vbo,
                                             const int vert_len,
                                             const IndexMask &node_mask,
-                                            const ScratchOffsets &scratch_offsets,
                                             DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -3126,45 +3063,48 @@ BLI_NOINLINE static void update_masks_bmesh(const Object &object,
   const Span<bke::pbvh::BMeshNode> nodes = pbvh.nodes<bke::pbvh::BMeshNode>();
   const BMesh &bm = *object.runtime->sculpt_session->bm;
   const int cd_offset = CustomData_get_offset_named(&bm.vdata, CD_PROP_FLOAT, ".sculpt_mask");
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(mask_format(), scratch_offsets.total);
-  if (cd_offset != -1) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          float *data = scratch_vbo->data<float>().data() + scratch_offsets.offsets[scratch_index];
-          float *data_start = data;
-          for (const BMFace *face :
-               BKE_pbvh_bmesh_node_faces(&const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
-          {
-            if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
-              continue;
+  stream_vbo_update(
+      attr_vbo,
+      mask_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        float *dst_data = reinterpret_cast<float *>(dst);
+        if (cd_offset != -1) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              float *data = dst_data + batch_offsets[i];
+              float *data_start = data;
+              for (const BMFace *face : BKE_pbvh_bmesh_node_faces(
+                       &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
+              {
+                if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
+                  continue;
+                }
+                const BMLoop *l = face->l_first;
+                *data = bmesh_cd_vert_get<float>(*l->prev->v, cd_offset);
+                data++;
+                *data = bmesh_cd_vert_get<float>(*l->v, cd_offset);
+                data++;
+                *data = bmesh_cd_vert_get<float>(*l->next->v, cd_offset);
+                data++;
+              }
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
             }
-            const BMLoop *l = face->l_first;
-            *data = bmesh_cd_vert_get<float>(*l->prev->v, cd_offset);
-            data++;
-            *data = bmesh_cd_vert_get<float>(*l->v, cd_offset);
-            data++;
-            *data = bmesh_cd_vert_get<float>(*l->next->v, cd_offset);
-            data++;
-          }
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-          scratch_vbo->data<float>()
-              .slice(scratch_offsets.offsets[scratch_index], dst_len)
-              .fill(0.0f);
-        },
-        exec_mode::grain_size(64));
-  }
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], 0.0f);
+            }
+          });
+        }
+      });
 }
 
 BLI_NOINLINE static void update_face_sets_bmesh(const Object &object,
@@ -3172,7 +3112,6 @@ BLI_NOINLINE static void update_face_sets_bmesh(const Object &object,
                                                 const Buffer &vbo,
                                                 const int vert_len,
                                                 const IndexMask &node_mask,
-                                                const ScratchOffsets &scratch_offsets,
                                                 DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -3182,47 +3121,48 @@ BLI_NOINLINE static void update_face_sets_bmesh(const Object &object,
   const int color_default = orig_mesh_data.face_set_default;
   const int color_seed = orig_mesh_data.face_set_seed;
   const int offset = CustomData_get_offset_named(&bm.pdata, CD_PROP_INT32, ".sculpt_face_set");
-  if (node_mask.is_empty()) {
-    return;
-  }
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(face_set_format(),
-                                                          scratch_offsets.total);
-  if (offset != -1) {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          uchar4 *data = scratch_vbo->data<uchar4>().data() +
-                         scratch_offsets.offsets[scratch_index];
-          uchar4 *data_start = data;
-          for (const BMFace *face :
-               BKE_pbvh_bmesh_node_faces(&const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
-          {
-            if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
-              continue;
+  stream_vbo_update(
+      attr_vbo,
+      face_set_format(),
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        uchar4 *dst_data = reinterpret_cast<uchar4 *>(dst);
+        if (offset != -1) {
+          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              uchar4 *data = dst_data + batch_offsets[i];
+              uchar4 *data_start = data;
+              for (const BMFace *face : BKE_pbvh_bmesh_node_faces(
+                       &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index])))
+              {
+                if (BM_elem_flag_test(face, BM_ELEM_HIDDEN)) {
+                  continue;
+                }
+                uchar4 color{UCHAR_MAX};
+                const int fset = bmesh_cd_face_get<int>(*face, offset);
+                if (fset != color_default) {
+                  BKE_paint_face_set_overlay_color_get(fset, color_seed, color);
+                }
+                std::fill_n(data, 3, color);
+                data += 3;
+              }
+              UNUSED_VARS_NDEBUG(data_start);
+              BLI_assert(data == data_start + vbo.sizes[node_index]);
             }
-            uchar4 color{UCHAR_MAX};
-            const int fset = bmesh_cd_face_get<int>(*face, offset);
-            if (fset != color_default) {
-              BKE_paint_face_set_overlay_color_get(fset, color_seed, color);
+          });
+        }
+        else {
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], uchar4(255));
             }
-            std::fill_n(data, 3, color);
-            data += 3;
-          }
-          UNUSED_VARS_NDEBUG(data_start);
-          BLI_assert(data == data_start + vbo.sizes[node_index]);
-        },
-        exec_mode::grain_size(1));
-  }
-  else {
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-          scratch_vbo->data<uchar4>()
-              .slice(scratch_offsets.offsets[scratch_index], dst_len)
-              .fill(uchar4(255));
-        },
-        exec_mode::grain_size(64));
-  }
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+          });
+        }
+      });
 }
 
 BLI_NOINLINE static void update_generic_attribute_bmesh(const Object &object,
@@ -3231,7 +3171,6 @@ BLI_NOINLINE static void update_generic_attribute_bmesh(const Object &object,
                                                         const int vert_len,
                                                         const StringRef name,
                                                         const IndexMask &node_mask,
-                                                        const ScratchOffsets &scratch_offsets,
                                                         DrawCacheImpl::AttributeData &attr_vbo)
 {
   PRF_scope(ProfileCategory::Draw);
@@ -3243,53 +3182,62 @@ BLI_NOINLINE static void update_generic_attribute_bmesh(const Object &object,
     return;
   }
 
-  if (node_mask.is_empty()) {
-    return;
-  }
-
   const bke::AttrType attr_type = attr ? attr.type : bke::AttrType::Float3;
   const GPUVertFormat format = attribute_format(orig_mesh_data, name, attr_type);
   if (!attr) {
-    gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(format, scratch_offsets.total);
-    node_mask.foreach_index(
-        [&](const int node_index, const int scratch_index) {
-          const int64_t dst_len = vbo.acquired[node_index] ? vbo.sizes[node_index] : 0;
-          scratch_vbo->data<float3>()
-              .slice(scratch_offsets.offsets[scratch_index], dst_len)
-              .fill(float3(0.0f));
-        },
-        exec_mode::grain_size(1));
-    finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+    stream_vbo_update(
+        attr_vbo,
+        format,
+        vbo,
+        vert_len,
+        node_mask,
+        [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+          float3 *dst_data = reinterpret_cast<float3 *>(dst);
+          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+            for (const int i : range) {
+              const int node_index = batch_nodes[i];
+              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], float3(0.0f));
+            }
+          });
+        });
     return;
   }
 
-  gpu::VertBufPtr scratch_vbo = create_vbo_scratch_buffer(format, scratch_offsets.total);
-  node_mask.foreach_index(
-      [&](const int node_index, const int scratch_index) {
-        const IndexRange scratch_range = vbo.scratch_range(node_index,
-                                                           scratch_offsets.offsets[scratch_index]);
-        bke::attribute_math::to_static_type(attr.type, [&]<typename T>() {
-          const auto &faces = BKE_pbvh_bmesh_node_faces(
-              &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index]));
-          if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
-            switch (attr.domain) {
-              case bke::AttrDomain::Point:
-                extract_data_vert_bmesh<T>(faces, attr.offset, *scratch_vbo, scratch_range);
-                break;
-              case bke::AttrDomain::Face:
-                extract_data_face_bmesh<T>(faces, attr.offset, *scratch_vbo, scratch_range);
-                break;
-              case bke::AttrDomain::Corner:
-                extract_data_corner_bmesh<T>(faces, attr.offset, *scratch_vbo, scratch_range);
-                break;
-              default:
-                BLI_assert_unreachable();
-            }
-          }
-        });
-      },
-      exec_mode::grain_size(1));
-  finalize_vbo_update(attr_vbo, vbo, vert_len, node_mask, scratch_offsets, scratch_vbo);
+  bke::attribute_math::to_static_type(attr.type, [&]<typename T>() {
+    if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
+      using VBOType = typename AttributeConverter<T>::VBOType;
+      stream_vbo_update(
+          attr_vbo,
+          format,
+          vbo,
+          vert_len,
+          node_mask,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+            VBOType *dst_data = reinterpret_cast<VBOType *>(dst);
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                const auto &faces = BKE_pbvh_bmesh_node_faces(
+                    &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index]));
+                MutableSpan<VBOType> node_dst(dst_data + batch_offsets[i], vbo.sizes[node_index]);
+                switch (attr.domain) {
+                  case bke::AttrDomain::Point:
+                    extract_data_vert_bmesh<T>(faces, attr.offset, node_dst);
+                    break;
+                  case bke::AttrDomain::Face:
+                    extract_data_face_bmesh<T>(faces, attr.offset, node_dst);
+                    break;
+                  case bke::AttrDomain::Corner:
+                    extract_data_corner_bmesh<T>(faces, attr.offset, node_dst);
+                    break;
+                  default:
+                    BLI_assert_unreachable();
+                }
+              }
+            });
+          });
+    }
+  });
 }
 
 static void create_lines_index_faces(const OffsetIndices<int> faces,
@@ -3923,33 +3871,31 @@ static void create_lines_index_grids(const CCGKey &key,
   }
 }
 
-Span<gpu::IndexBufPtr> DrawCacheImpl::ensure_lines_indices(const Object &object,
-                                                           const OrigMeshData &orig_mesh_data,
-                                                           const IndexMask &node_mask,
-                                                           const bool coarse,
-                                                           const bool internal_edges)
+void DrawCacheImpl::ensure_lines_indices(const Object &object,
+                                         const OrigMeshData &orig_mesh_data,
+                                         const IndexMask &node_mask,
+                                         const bool coarse,
+                                         const bool internal_edges)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = this->tree();
   IBOFamily &ibo_family = internal_edges ? ibo_lines_internal_ :
                                            (coarse ? ibo_lines_coarse_ : ibo_lines_);
-  ibo_family.ensure_capacity();
   const Buffer &ibo_buffer = ibo_family.buffer;
-  Vector<gpu::IndexBufPtr> &ibos = ibo_family.ibos;
-  ibos.resize(pbvh.nodes_num());
+  ibo_family.valid.resize(pbvh.nodes_num(), false);
 
-  /* Whenever a node's visible triangle count has changed the index buffers are freed, so we only
-   * recalculate null IBOs here. A new mask is recalculated for more even task distribution between
-   * threads. */
+  /* Whenever a node's visible edge count has changed its valid bit is cleared, so we only
+   * recalculate invalid nodes here. A new mask is recalculated for more even task distribution
+   * between threads. */
   IndexMaskMemory memory;
   const IndexMask nodes_to_calculate = IndexMask::from_predicate(
       node_mask, memory, [&](const int node_index) {
-        return !ibos[node_index] && ibo_buffer.acquired[node_index];
+        return !ibo_family.valid[node_index] && ibo_buffer.acquired[node_index];
       });
 
-  /* Build scratch offsets for the dirty node family, and the scratch buffer to stage into. */
-  const ScratchOffsets scratch_offsets = build_scratch_offsets(ibo_buffer, nodes_to_calculate);
-  Array<uint32_t> scratch_buffer(uint32_t(scratch_offsets.total));
+  if (nodes_to_calculate.is_empty() || ibo_buffer.space.size() == 0) {
+    return;
+  }
 
   switch (pbvh.type()) {
     case bke::pbvh::Type::Mesh: {
@@ -3958,76 +3904,89 @@ Span<gpu::IndexBufPtr> DrawCacheImpl::ensure_lines_indices(const Object &object,
       const OffsetIndices<int> faces = mesh.faces();
       const bke::AttributeAccessor attributes = orig_mesh_data.attributes;
       const VArraySpan hide_poly = *attributes.lookup<bool>(".hide_poly", bke::AttrDomain::Face);
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            create_lines_index_faces(faces,
-                                     hide_poly,
-                                     nodes[node_index].faces(),
-                                     vbo_.offsets[node_index],
-                                     ibo_buffer.sizes[node_index],
-                                     scratch_buffer.data() +
-                                         scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                create_lines_index_faces(faces,
+                                         hide_poly,
+                                         nodes[node_index].faces(),
+                                         vbo_.offsets[node_index],
+                                         ibo_buffer.sizes[node_index],
+                                         dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
     case bke::pbvh::Type::Multires: {
       const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
       const MultiresDrawView view = MultiresDrawView::get(object, pbvh);
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            create_lines_index_multires(view.faces_per_corner,
-                                        view.hidden_faces,
-                                        view.base_topo,
-                                        nodes[node_index].faces(),
-                                        vbo_.offsets[node_index],
-                                        ibo_buffer.sizes[node_index],
-                                        coarse,
-                                        internal_edges,
-                                        scratch_buffer.data() +
-                                            scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                create_lines_index_multires(view.faces_per_corner,
+                                            view.hidden_faces,
+                                            view.base_topo,
+                                            nodes[node_index].faces(),
+                                            vbo_.offsets[node_index],
+                                            ibo_buffer.sizes[node_index],
+                                            coarse,
+                                            internal_edges,
+                                            dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
     case bke::pbvh::Type::Grids: {
       const Span<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
       const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
       const CCGKey key = BKE_subdiv_ccg_key_top_level(subdiv_ccg);
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            create_lines_index_grids(key,
-                                     subdiv_ccg.grid_hidden,
-                                     coarse,
-                                     nodes[node_index].grids(),
-                                     use_flat_layout_[node_index],
-                                     vbo_.offsets[node_index],
-                                     ibo_buffer.sizes[node_index],
-                                     scratch_buffer.data() +
-                                         scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                create_lines_index_grids(key,
+                                         subdiv_ccg.grid_hidden,
+                                         coarse,
+                                         nodes[node_index].grids(),
+                                         use_flat_layout_[node_index],
+                                         vbo_.offsets[node_index],
+                                         ibo_buffer.sizes[node_index],
+                                         dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
     case bke::pbvh::Type::BMesh: {
       const Span<bke::pbvh::BMeshNode> nodes = pbvh.nodes<bke::pbvh::BMeshNode>();
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            const Set<BMFace *, 0> &faces = BKE_pbvh_bmesh_node_faces(
-                &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index]));
-            create_lines_index_bmesh(faces,
-                                     vbo_.offsets[node_index],
-                                     ibo_buffer.sizes[node_index],
-                                     scratch_buffer.data() +
-                                         scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                const Set<BMFace *, 0> &faces = BKE_pbvh_bmesh_node_faces(
+                    &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index]));
+                create_lines_index_bmesh(faces,
+                                         vbo_.offsets[node_index],
+                                         ibo_buffer.sizes[node_index],
+                                         dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
   }
-
-  ibo_family.commit_subranges(nodes_to_calculate, scratch_offsets, scratch_buffer);
-  return ibos;
 }
 
 BitSpan DrawCacheImpl::ensure_use_flat_layout(const Object &object,
@@ -4058,39 +4017,27 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
   const IndexMask dirty_mask = IndexMask::from_bits(
       node_mask.slice_content(attr_vbo.dirty_nodes.index_range()), attr_vbo.dirty_nodes, memory);
 
-  const ScratchOffsets scratch_offsets = (attr_vbo.vbo == nullptr) ?
-                                             build_vbo_initial_offsets(vbo_, dirty_mask) :
-                                             build_scratch_offsets(vbo_, dirty_mask);
+  if (dirty_mask.is_empty()) {
+    return attr_vbo;
+  }
 
   switch (pbvh.type()) {
     case bke::pbvh::Type::Mesh: {
       if (const CustomRequest *request_type = std::get_if<CustomRequest>(&attr)) {
         switch (*request_type) {
           case CustomRequest::Position:
-            update_positions_mesh(
-                object, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+            update_positions_mesh(object, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::Normal:
-            update_normals_mesh(
-                object, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+            update_normals_mesh(object, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::Mask:
-            update_masks_mesh(object,
-                              orig_mesh_data,
-                              vbo_,
-                              vbo_.space.size(),
-                              dirty_mask,
-                              scratch_offsets,
-                              attr_vbo);
+            update_masks_mesh(
+                object, orig_mesh_data, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::FaceSet:
-            update_face_sets_mesh(object,
-                                  orig_mesh_data,
-                                  vbo_,
-                                  vbo_.space.size(),
-                                  dirty_mask,
-                                  scratch_offsets,
-                                  attr_vbo);
+            update_face_sets_mesh(
+                object, orig_mesh_data, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
         }
       }
@@ -4101,7 +4048,6 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
                                       vbo_.space.size(),
                                       std::get<GenericRequest>(attr),
                                       dirty_mask,
-                                      scratch_offsets,
                                       attr_vbo);
       }
       break;
@@ -4111,25 +4057,19 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
         switch (*request_type) {
           case CustomRequest::Position:
             update_positions_multires(
-                object_orig, pbvh, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+                object_orig, pbvh, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::Normal:
             update_normals_multires(
-                object_orig, pbvh, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+                object_orig, pbvh, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::Mask:
             update_masks_multires(
-                object_orig, pbvh, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+                object_orig, pbvh, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::FaceSet:
-            update_face_sets_multires(object_orig,
-                                      pbvh,
-                                      orig_mesh_data,
-                                      vbo_,
-                                      vbo_.space.size(),
-                                      dirty_mask,
-                                      scratch_offsets,
-                                      attr_vbo);
+            update_face_sets_multires(
+                object_orig, pbvh, orig_mesh_data, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
         }
       }
@@ -4141,7 +4081,6 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
                                           vbo_.space.size(),
                                           std::get<GenericRequest>(attr),
                                           dirty_mask,
-                                          scratch_offsets,
                                           attr_vbo);
       }
       break;
@@ -4150,13 +4089,8 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
       if (const CustomRequest *request_type = std::get_if<CustomRequest>(&attr)) {
         switch (*request_type) {
           case CustomRequest::Position:
-            update_positions_grids(object,
-                                   vbo_,
-                                   vbo_.space.size(),
-                                   use_flat_layout_,
-                                   dirty_mask,
-                                   scratch_offsets,
-                                   attr_vbo);
+            update_positions_grids(
+                object, vbo_, vbo_.space.size(), use_flat_layout_, dirty_mask, attr_vbo);
             break;
           case CustomRequest::Normal:
             update_normals_grids(object,
@@ -4165,17 +4099,11 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
                                  vbo_.space.size(),
                                  use_flat_layout_,
                                  dirty_mask,
-                                 scratch_offsets,
                                  attr_vbo);
             break;
           case CustomRequest::Mask:
-            update_masks_grids(object,
-                               vbo_,
-                               vbo_.space.size(),
-                               use_flat_layout_,
-                               dirty_mask,
-                               scratch_offsets,
-                               attr_vbo);
+            update_masks_grids(
+                object, vbo_, vbo_.space.size(), use_flat_layout_, dirty_mask, attr_vbo);
             break;
           case CustomRequest::FaceSet:
             update_face_sets_grids(object,
@@ -4184,7 +4112,6 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
                                    vbo_.space.size(),
                                    use_flat_layout_,
                                    dirty_mask,
-                                   scratch_offsets,
                                    attr_vbo);
             break;
         }
@@ -4197,7 +4124,6 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
                                        std::get<GenericRequest>(attr),
                                        use_flat_layout_,
                                        dirty_mask,
-                                       scratch_offsets,
                                        attr_vbo);
       }
       break;
@@ -4206,25 +4132,17 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
       if (const CustomRequest *request_type = std::get_if<CustomRequest>(&attr)) {
         switch (*request_type) {
           case CustomRequest::Position:
-            update_positions_bmesh(
-                object, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+            update_positions_bmesh(object, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::Normal:
-            update_normals_bmesh(
-                object, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+            update_normals_bmesh(object, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::Mask:
-            update_masks_bmesh(
-                object, vbo_, vbo_.space.size(), dirty_mask, scratch_offsets, attr_vbo);
+            update_masks_bmesh(object, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
           case CustomRequest::FaceSet:
-            update_face_sets_bmesh(object,
-                                   orig_mesh_data,
-                                   vbo_,
-                                   vbo_.space.size(),
-                                   dirty_mask,
-                                   scratch_offsets,
-                                   attr_vbo);
+            update_face_sets_bmesh(
+                object, orig_mesh_data, vbo_, vbo_.space.size(), dirty_mask, attr_vbo);
             break;
         }
       }
@@ -4235,7 +4153,6 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
                                        vbo_.space.size(),
                                        std::get<GenericRequest>(attr),
                                        dirty_mask,
-                                       scratch_offsets,
                                        attr_vbo);
       }
       break;
@@ -4250,31 +4167,29 @@ DrawCacheImpl::AttributeData &DrawCacheImpl::ensure_attribute_data(
   return attr_vbo;
 }
 
-Span<gpu::IndexBufPtr> DrawCacheImpl::ensure_tri_indices(const Object &object,
-                                                         const OrigMeshData &orig_mesh_data,
-                                                         const IndexMask &node_mask,
-                                                         const bool coarse)
+void DrawCacheImpl::ensure_tri_indices(const Object &object,
+                                       const OrigMeshData &orig_mesh_data,
+                                       const IndexMask &node_mask,
+                                       const bool coarse)
 {
   PRF_scope(ProfileCategory::Draw);
   const bke::pbvh::Tree &pbvh = this->tree();
   IBOFamily &ibo_family = coarse ? ibo_tris_coarse_ : ibo_tris_;
-  ibo_family.ensure_capacity();
   const Buffer &ibo_buffer = ibo_family.buffer;
-  Vector<gpu::IndexBufPtr> &ibos = ibo_family.ibos;
-  ibos.resize(pbvh.nodes_num());
+  ibo_family.valid.resize(pbvh.nodes_num(), false);
 
-  /* Whenever a node's visible triangle count has changed the index buffers are freed, so we only
-   * recalculate null IBOs here. A new mask is recalculated for more even task distribution between
-   * threads. */
+  /* Whenever a node's visible triangle count has changed its valid bit is cleared, so we only
+   * recalculate invalid nodes here. A new mask is recalculated for more even task distribution
+   * between threads. */
   IndexMaskMemory memory;
   const IndexMask nodes_to_calculate = IndexMask::from_predicate(
       node_mask, memory, [&](const int node_index) {
-        return !ibos[node_index] && ibo_buffer.acquired[node_index];
+        return !ibo_family.valid[node_index] && ibo_buffer.acquired[node_index];
       });
 
-  /* Build scratch offsets for the dirty node family, and the scratch buffer to stage into. */
-  const ScratchOffsets scratch_offsets = build_scratch_offsets(ibo_buffer, nodes_to_calculate);
-  Array<uint32_t> scratch_buffer(uint32_t(scratch_offsets.total));
+  if (nodes_to_calculate.is_empty() || ibo_buffer.space.size() == 0) {
+    return;
+  }
 
   switch (pbvh.type()) {
     case bke::pbvh::Type::Mesh: {
@@ -4284,34 +4199,43 @@ Span<gpu::IndexBufPtr> DrawCacheImpl::ensure_tri_indices(const Object &object,
       const Span<int3> corner_tris = mesh.corner_tris();
       const bke::AttributeAccessor attributes = orig_mesh_data.attributes;
       const VArraySpan hide_poly = *attributes.lookup<bool>(".hide_poly", bke::AttrDomain::Face);
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            create_tri_index_mesh(faces,
-                                  corner_tris,
-                                  hide_poly,
-                                  nodes[node_index],
-                                  vbo_.offsets[node_index],
-                                  ibo_buffer.sizes[node_index],
-                                  scratch_buffer.data() + scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                create_tri_index_mesh(faces,
+                                      corner_tris,
+                                      hide_poly,
+                                      nodes[node_index],
+                                      vbo_.offsets[node_index],
+                                      ibo_buffer.sizes[node_index],
+                                      dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
     case bke::pbvh::Type::Multires: {
       const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
       const MultiresDrawView view = MultiresDrawView::get(object, pbvh);
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            create_tri_index_multires(view.faces_per_corner,
-                                      view.hidden_faces,
-                                      view.base_topo,
-                                      nodes[node_index].faces(),
-                                      vbo_.offsets[node_index],
-                                      ibo_buffer.sizes[node_index],
-                                      scratch_buffer.data() +
-                                          scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                create_tri_index_multires(view.faces_per_corner,
+                                          view.hidden_faces,
+                                          view.base_topo,
+                                          nodes[node_index].faces(),
+                                          vbo_.offsets[node_index],
+                                          ibo_buffer.sizes[node_index],
+                                          dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
     case bke::pbvh::Type::Grids: {
@@ -4325,51 +4249,116 @@ Span<gpu::IndexBufPtr> DrawCacheImpl::ensure_tri_indices(const Object &object,
       const Span<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
       const SubdivCCG &subdiv_ccg = *object.runtime->sculpt_session->subdiv_ccg;
       const CCGKey key = BKE_subdiv_ccg_key_top_level(subdiv_ccg);
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            create_tri_index_grids(key,
-                                   subdiv_ccg.grid_hidden,
-                                   coarse,
-                                   nodes[node_index].grids(),
-                                   use_flat_layout_[node_index],
-                                   vbo_.offsets[node_index],
-                                   ibo_buffer.sizes[node_index],
-                                   scratch_buffer.data() + scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                create_tri_index_grids(key,
+                                       subdiv_ccg.grid_hidden,
+                                       coarse,
+                                       nodes[node_index].grids(),
+                                       use_flat_layout_[node_index],
+                                       vbo_.offsets[node_index],
+                                       ibo_buffer.sizes[node_index],
+                                       dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
     case bke::pbvh::Type::BMesh: {
       const Span<bke::pbvh::BMeshNode> nodes = pbvh.nodes<bke::pbvh::BMeshNode>();
-      nodes_to_calculate.foreach_index(
-          [&](const int node_index, const int scratch_index) {
-            const Set<BMFace *, 0> &faces = BKE_pbvh_bmesh_node_faces(
-                &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index]));
-            create_tri_index_bmesh(faces,
-                                   vbo_.offsets[node_index],
-                                   ibo_buffer.sizes[node_index],
-                                   scratch_buffer.data() + scratch_offsets.offsets[scratch_index]);
-          },
-          exec_mode::grain_size(1));
+      ibo_family.stream_upload(
+          nodes_to_calculate,
+          [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uint32_t *dst) {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                const Set<BMFace *, 0> &faces = BKE_pbvh_bmesh_node_faces(
+                    &const_cast<bke::pbvh::BMeshNode &>(nodes[node_index]));
+                create_tri_index_bmesh(faces,
+                                       vbo_.offsets[node_index],
+                                       ibo_buffer.sizes[node_index],
+                                       dst + batch_offsets[i]);
+              }
+            });
+          });
       break;
     }
   }
-
-  ibo_family.commit_subranges(nodes_to_calculate, scratch_offsets, scratch_buffer);
-  return ibos;
 }
 
-void DrawCacheImpl::IBOFamily::commit_subranges(const IndexMask &node_mask,
-                                                const ScratchOffsets &scratch_offsets,
-                                                const Span<uint32_t> scratch_buffer)
+void DrawCacheImpl::IBOFamily::stream_upload(
+    const IndexMask &node_mask,
+    const FunctionRef<void(Span<int> batch_nodes, Span<int64_t> batch_offsets, uint32_t *dst)>
+        fill_batch)
 {
-  node_mask.foreach_index([&](const int node_index, const int scratch_index) {
+  if (node_mask.is_empty() || buffer.space.size() == 0) {
+    return;
+  }
+  this->ensure_capacity();
+
+  constexpr int64_t max_indices_per_batch = std::max<int64_t>(
+      1, UPLOAD_CHUNK_BYTES / int64_t(sizeof(uint32_t)));
+
+  Vector<int> batch_nodes;
+  Vector<int64_t> batch_offsets;
+  Vector<gpu::IndexBufCopyRange> ranges;
+  int64_t batch_indices = 0;
+
+  auto flush_batch = [&]() {
+    if (batch_indices == 0) {
+      batch_nodes.clear();
+      batch_offsets.clear();
+      ranges.clear();
+      return;
+    }
+    ibo->update_sub(uint(batch_indices), ranges, [&](void *dst) {
+      fill_batch(batch_nodes, batch_offsets, static_cast<uint32_t *>(dst));
+    });
+    batch_nodes.clear();
+    batch_offsets.clear();
+    ranges.clear();
+    batch_indices = 0;
+  };
+
+  node_mask.foreach_index([&](const int node_index) {
+    if (!buffer.acquired[node_index]) {
+      return;
+    }
     const IndexRange dst_range = buffer.index_range(node_index);
-    update_ibos_subrange(
-        *ibo, dst_range, scratch_buffer.data() + scratch_offsets.offsets[scratch_index]);
-    ibos[node_index] = gpu::IndexBufPtr(
-        GPU_indexbuf_create_subrange(ibo.get(), uint(dst_range.start()), uint(dst_range.size())));
+    if (dst_range.is_empty()) {
+      return;
+    }
+    const int64_t node_indices = dst_range.size();
+    if (batch_indices > 0 && batch_indices + node_indices > max_indices_per_batch) {
+      flush_batch();
+    }
+    const int64_t src_start = batch_indices;
+    batch_nodes.append(node_index);
+    batch_offsets.append(src_start);
+    batch_indices += node_indices;
+
+    const uint u_src = uint(src_start);
+    const uint u_dst = uint(dst_range.start());
+    const uint u_len = uint(node_indices);
+    if (!ranges.is_empty()) {
+      gpu::IndexBufCopyRange &prev = ranges.last();
+      if (prev.source_first_index + prev.index_len == u_src &&
+          prev.dest_first_index + prev.index_len == u_dst)
+      {
+        prev.index_len += u_len;
+        return;
+      }
+    }
+    ranges.append(gpu::IndexBufCopyRange{u_src, u_dst, u_len});
   });
+
+  flush_batch();
+
+  node_mask.foreach_index([&](const int node_index) { valid[node_index].set(); });
 }
 
 void DrawCacheImpl::IBOFamily::ensure_capacity()
@@ -4386,14 +4375,6 @@ void DrawCacheImpl::IBOFamily::ensure_capacity()
   /* Copy over data from previous buffer. */
   if (ibo) {
     new_ibo->copy_sub(*ibo, 0, 0, ibo->index_len_get());
-    /* Rebuild all subranges. */
-    for (gpu::IndexBufPtr &ibo_sub : ibos) {
-      if (ibo_sub) {
-        gpu::IndexBufPtr new_sub = gpu::IndexBufPtr(GPU_indexbuf_create_subrange(
-            new_ibo.get(), ibo_sub->index_start_get(), ibo_sub->index_len_get()));
-        ibo_sub.swap(new_sub);
-      }
-    }
   }
   ibo.swap(new_ibo);
 }
@@ -4414,10 +4395,10 @@ static IndexMask add_split_bmesh_nodes(const bke::pbvh::Tree &pbvh,
   return IndexMask::from_union(node_mask, internal_nodes, memory);
 }
 
-Span<Batch *> DrawCacheImpl::ensure_tris_batches(const Object &object,
-                                                 const bke::pbvh::Tree &pbvh_to_draw,
-                                                 const ViewportRequest &request,
-                                                 const IndexMask &nodes_to_update)
+DrawData DrawCacheImpl::ensure_tris_batch(const Object &object,
+                                          const bke::pbvh::Tree &pbvh_to_draw,
+                                          const ViewportRequest &request,
+                                          const IndexMask &nodes_to_update)
 {
   PRF_scope(ProfileCategory::Draw);
   this->pbvh_ = &pbvh_to_draw;
@@ -4440,8 +4421,7 @@ Span<Batch *> DrawCacheImpl::ensure_tris_batches(const Object &object,
 
   this->free_nodes_with_changed_topology(pbvh);
 
-  const Span<gpu::IndexBufPtr> ibos = this->ensure_tri_indices(
-      object, orig_mesh_data, nodes_to_update, coarse);
+  this->ensure_tri_indices(object, orig_mesh_data, nodes_to_update, coarse);
 
   for (const AttributeRequest &attr : request.attributes) {
     this->ensure_attribute_data(object, orig_mesh_data, attr, nodes_to_update);
@@ -4452,74 +4432,69 @@ Span<Batch *> DrawCacheImpl::ensure_tris_batches(const Object &object,
   Vector<gpu::VertBuf *> attr_vbos;
   for (const AttributeRequest &attr : request.attributes) {
     if (const AttributeData *attr_data = attribute_vbos_.lookup_ptr(attr)) {
-      attr_vbos.append(attr_data->vbo.get());
+      if (attr_data->vbo != nullptr) {
+        attr_vbos.append(attr_data->vbo.get());
+      }
     }
   }
 
-  /* Except for the first iteration of the draw loop, we only need to rebuild batches for nodes
-   * with changed topology (visible triangle count). Rebuilds reconfigure the batch in place (the
-   * passes that draw them cache the raw batch pointers until submit, so freeing them mid-frame
-   * would leave those passes with dangling pointers). */
   BatchCache &batch_cache = tris_batches_.lookup_or_add_default(request);
-  Vector<Batch *> &batches = batch_cache.batches;
-  batches.resize(pbvh.nodes_num(), nullptr);
-  batch_cache.dirty.resize(pbvh.nodes_num(), true);
-  nodes_to_update.foreach_index(
-      [&](const int node_index) {
-        const bool has_ibo = !ibos.is_empty() && ibos[node_index] != nullptr;
-        if (!batches[node_index] || batch_cache.dirty[node_index] ||
-            batches[node_index]->gpu_batch()->elem_() !=
-                (has_ibo ? ibos[node_index].get() : nullptr))
-        {
-          if (!has_ibo) {
-            /* No geometry for this node. Clear the batch so it doesn't reference a freed index
-             * buffer, without freeing it as passes may still reference it. */
-            Batch::clear(batches[node_index]);
-            return;
-          }
-          if (!batches[node_index]) {
-            batches[node_index] = MEM_new<Batch>(__func__, GPU_batch_calloc());
-          }
-          Batch::clear(batches[node_index]);
-          GPU_batch_init(
-              batches[node_index]->gpu_batch(), GPU_PRIM_TRIS, nullptr, ibos[node_index].get());
-          for (gpu::VertBuf *vbo : attr_vbos) {
-            GPU_batch_vertbuf_add(batches[node_index]->gpu_batch(), vbo, false);
-          }
-        }
-      },
-      exec_mode::grain_size(64));
-  /* Clear the tags in a separate serial loop, since neighboring bits share the same word. */
-  nodes_to_update.foreach_index([&](const int node_index) {
-    if (!ibos.is_empty() && ibos[node_index]) {
-      batch_cache.dirty[node_index].reset();
-    }
-  });
+  if (ibo_family.ibo == nullptr || attr_vbos.is_empty()) {
+    Batch::clear(batch_cache.batch);
+    batch_cache.vbo_count = 0;
+    return {};
+  }
 
-  return batches;
+  bool needs_rebuild = !batch_cache.batch || batch_cache.dirty ||
+                       batch_cache.vbo_count != attr_vbos.size() ||
+                       batch_cache.batch->gpu_batch()->elem_() != ibo_family.ibo.get();
+  if (!needs_rebuild) {
+    gpu::Batch *gpu_batch = batch_cache.batch->gpu_batch();
+    for (gpu::VertBuf *vbo : attr_vbos) {
+      if (!GPU_batch_vertbuf_has(gpu_batch, vbo)) {
+        needs_rebuild = true;
+        break;
+      }
+    }
+  }
+
+  if (needs_rebuild) {
+    if (!batch_cache.batch) {
+      batch_cache.batch = MEM_new<Batch>(__func__, GPU_batch_calloc());
+    }
+    Batch::clear(batch_cache.batch);
+    GPU_batch_init(batch_cache.batch->gpu_batch(), GPU_PRIM_TRIS, nullptr, ibo_family.ibo.get());
+    for (gpu::VertBuf *vbo : attr_vbos) {
+      GPU_batch_vertbuf_add(batch_cache.batch->gpu_batch(), vbo, false);
+    }
+    batch_cache.vbo_count = uint8_t(attr_vbos.size());
+    batch_cache.dirty = false;
+  }
+
+  return DrawData{batch_cache.batch, ibo_family.buffer.offsets, ibo_family.buffer.sizes};
 }
 
-Span<Batch *> DrawCacheImpl::ensure_lines_batches(const Object &object,
+DrawData DrawCacheImpl::ensure_lines_batch(const Object &object,
+                                           const bke::pbvh::Tree &pbvh_to_draw,
+                                           const ViewportRequest &request,
+                                           const IndexMask &nodes_to_update)
+{
+  return this->ensure_lines_batch_common(object, pbvh_to_draw, request, nodes_to_update, false);
+}
+
+DrawData DrawCacheImpl::ensure_lines_internal_batch(const Object &object,
+                                                    const bke::pbvh::Tree &pbvh_to_draw,
+                                                    const ViewportRequest &request,
+                                                    const IndexMask &nodes_to_update)
+{
+  return this->ensure_lines_batch_common(object, pbvh_to_draw, request, nodes_to_update, true);
+}
+
+DrawData DrawCacheImpl::ensure_lines_batch_common(const Object &object,
                                                   const bke::pbvh::Tree &pbvh_to_draw,
                                                   const ViewportRequest &request,
-                                                  const IndexMask &nodes_to_update)
-{
-  return this->ensure_lines_batches_common(object, pbvh_to_draw, request, nodes_to_update, false);
-}
-
-Span<Batch *> DrawCacheImpl::ensure_lines_internal_batches(const Object &object,
-                                                           const bke::pbvh::Tree &pbvh_to_draw,
-                                                           const ViewportRequest &request,
-                                                           const IndexMask &nodes_to_update)
-{
-  return this->ensure_lines_batches_common(object, pbvh_to_draw, request, nodes_to_update, true);
-}
-
-Span<Batch *> DrawCacheImpl::ensure_lines_batches_common(const Object &object,
-                                                         const bke::pbvh::Tree &pbvh_to_draw,
-                                                         const ViewportRequest &request,
-                                                         const IndexMask &nodes_to_update,
-                                                         const bool internal_edges)
+                                                  const IndexMask &nodes_to_update,
+                                                  const bool internal_edges)
 {
   PRF_scope(ProfileCategory::Draw);
   this->pbvh_ = &pbvh_to_draw;
@@ -4549,43 +4524,34 @@ Span<Batch *> DrawCacheImpl::ensure_lines_batches_common(const Object &object,
 
   const AttributeData &position = this->ensure_attribute_data(
       object, orig_mesh_data, CustomRequest::Position, nodes_to_update);
-  const Span<gpu::IndexBufPtr> lines = this->ensure_lines_indices(
-      object, orig_mesh_data, nodes_to_update, coarse, internal_edges);
+  this->ensure_lines_indices(object, orig_mesh_data, nodes_to_update, coarse, internal_edges);
 
-  /* See the note on #ensure_tris_batches for why the batches are reconfigured in place. */
+  /* See the note on #ensure_tris_batch for why the batch is reconfigured in place. */
   BatchCache &batch_cache = internal_edges ? lines_batches_internal_ :
                                              (coarse ? lines_batches_coarse_ : lines_batches_);
-  Vector<Batch *> &batches = batch_cache.batches;
-  batches.resize(pbvh.nodes_num(), nullptr);
-  batch_cache.dirty.resize(pbvh.nodes_num(), true);
-  nodes_to_update.foreach_index(
-      [&](const int node_index) {
-        if (lines[node_index] == nullptr || lines[node_index]->index_len_get() == 0) {
-          /* See the same case in #ensure_tris_batches. */
-          Batch::clear(batches[node_index]);
-          return;
-        }
-        if (!batches[node_index] || batch_cache.dirty[node_index] ||
-            batches[node_index]->gpu_batch()->elem_() != lines[node_index].get())
-        {
-          if (!batches[node_index]) {
-            batches[node_index] = MEM_new<Batch>(__func__, GPU_batch_calloc());
-          }
-          Batch::clear(batches[node_index]);
-          GPU_batch_init(
-              batches[node_index]->gpu_batch(), GPU_PRIM_LINES, nullptr, lines[node_index].get());
-          GPU_batch_vertbuf_add(batches[node_index]->gpu_batch(), position.vbo.get(), false);
-        }
-      },
-      exec_mode::grain_size(64));
-  /* Clear the tags in a separate serial loop, since neighboring bits share the same word. */
-  nodes_to_update.foreach_index([&](const int node_index) {
-    if (lines[node_index]) {
-      batch_cache.dirty[node_index].reset();
-    }
-  });
+  if (ibo_family.ibo == nullptr || position.vbo == nullptr) {
+    Batch::clear(batch_cache.batch);
+    batch_cache.vbo_count = 0;
+    return {};
+  }
 
-  return batches;
+  const bool needs_rebuild = !batch_cache.batch || batch_cache.dirty ||
+                             batch_cache.vbo_count != 1 ||
+                             batch_cache.batch->gpu_batch()->elem_() != ibo_family.ibo.get() ||
+                             !GPU_batch_vertbuf_has(batch_cache.batch->gpu_batch(),
+                                                    position.vbo.get());
+  if (needs_rebuild) {
+    if (!batch_cache.batch) {
+      batch_cache.batch = MEM_new<Batch>(__func__, GPU_batch_calloc());
+    }
+    Batch::clear(batch_cache.batch);
+    GPU_batch_init(batch_cache.batch->gpu_batch(), GPU_PRIM_LINES, nullptr, ibo_family.ibo.get());
+    GPU_batch_vertbuf_add(batch_cache.batch->gpu_batch(), position.vbo.get(), false);
+    batch_cache.vbo_count = 1;
+    batch_cache.dirty = false;
+  }
+
+  return DrawData{batch_cache.batch, ibo_family.buffer.offsets, ibo_family.buffer.sizes};
 }
 
 Span<int> DrawCacheImpl::ensure_material_indices(const Object &object,
@@ -4611,12 +4577,9 @@ bool DrawCacheImpl::IBOFamily::ensure_ranges(
   PRF_scope(ProfileCategory::Draw);
   BitVector<> moved;
   const bool grown = buffer.ensure_ranges(nodes_num, node_mask, calc_sizes, moved);
-  /* A moved sub-range only invalidates this family's own index buffers. The other families are
-   * deliberately left alone: another draw engine may have retrieved their batches earlier in this
-   * same frame, and freeing an index buffer out from under one of those leaves the pass that
-   * cached the batch pointer referencing freed memory. */
+  /* A moved sub-range only invalidates this family's own index data. */
   IndexMaskMemory memory;
-  free_ibos(ibos, IndexMask::from_bits(moved, memory));
+  this->invalidate(IndexMask::from_bits(moved, memory));
   return grown;
 }
 
@@ -4645,11 +4608,11 @@ void DrawCacheImpl::tag_batches_dirty()
   /* Batches reference the shared buffers with raw pointers, so a reallocation invalidates all of
    * them, including the batches of viewports that aren't drawing right now. */
   for (BatchCache &batch_cache : tris_batches_.values()) {
-    batch_cache.dirty.fill(true);
+    batch_cache.dirty = true;
   }
-  lines_batches_.dirty.fill(true);
-  lines_batches_coarse_.dirty.fill(true);
-  lines_batches_internal_.dirty.fill(true);
+  lines_batches_.dirty = true;
+  lines_batches_coarse_.dirty = true;
+  lines_batches_internal_.dirty = true;
 }
 
 }  // namespace draw::pbvh

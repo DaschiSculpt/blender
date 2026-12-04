@@ -141,7 +141,8 @@ class VKBuffer : public NonCopyable {
    * Flush the mapped memory after writing to it on the host. Only has an effect if the memory is
    * not host coherent.
    */
-  void flush_mapped_memory();
+  void flush_mapped_memory() const;
+  void flush_mapped_memory(size_t offset, size_t size) const;
 
   /**
    * Invalidates the mapped memory after writing to it on the device. Only has an effect if the
