@@ -27,7 +27,6 @@ set(INC_GLSL
 )
 
 set(SRC_GLSL_VERT
-  overlay_clipbound_vert.glsl
   overlay_edit_curves_handle_vert.glsl
   overlay_edit_pointcloud_vert.glsl
   overlay_edit_mesh_skin_root_vert.glsl
@@ -38,16 +37,10 @@ set(SRC_GLSL_VERT
   overlay_fullscreen_vert.glsl
   overlay_grid_vert.glsl
   overlay_image_vert.glsl
-  overlay_motion_path_line_vert.glsl
-  overlay_motion_path_point_vert.glsl
   overlay_paint_face_vert.glsl
   overlay_paint_point_vert.glsl
   overlay_paint_texture_vert.glsl
-  overlay_paint_weight_vert.glsl
   overlay_paint_wire_vert.glsl
-  overlay_sculpt_curves_cage_vert.glsl
-  overlay_sculpt_curves_selection_vert.glsl
-  overlay_sculpt_mask_vert.glsl
   overlay_viewer_attribute_curve_vert.glsl
   overlay_viewer_attribute_curves_vert.glsl
   overlay_viewer_attribute_mesh_vert.glsl
@@ -55,18 +48,12 @@ set(SRC_GLSL_VERT
 )
 
 set(SRC_GLSL_FRAG
-  overlay_background_frag.glsl
   overlay_edit_uv_image_mask_frag.glsl
-  overlay_extra_frag.glsl
   overlay_grid_frag.glsl
   overlay_image_frag.glsl
-  overlay_motion_path_line_frag.glsl
   overlay_outline_detect_frag.glsl
   overlay_paint_texture_frag.glsl
-  overlay_paint_weight_frag.glsl
   overlay_point_varying_color_frag.glsl
-  overlay_sculpt_curves_selection_frag.glsl
-  overlay_sculpt_mask_frag.glsl
   overlay_uniform_color_frag.glsl
   # TODO(fclem): rename to overlay_varying_color_frag.glsl
   overlay_varying_color.glsl

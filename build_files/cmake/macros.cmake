@@ -611,7 +611,11 @@ endfunction()
 function(setup_platform_linker_libs
   target
   )
-  # TBB malloc must be early in the list, to be before PTHREAD (see #57998).
+  # jemalloc must be early in the list, to be before pthread (see #57998).
+  if(WITH_MEM_JEMALLOC)
+    target_link_libraries(${target} PRIVATE ${JEMALLOC_LIBRARIES})
+  endif()
+
   if(WITH_TBB_MALLOC_PROXY)
     target_link_libraries(${target}
       PRIVATE ${TBB_MALLOC_LIBRARIES}
@@ -659,6 +663,9 @@ function(get_compiler_simd_flags
       if(UNIX AND NOT APPLE)
         # Target ARMv8.2-A with dot product and half float.
         set(${_simd_flags} "-march=armv8.2-a+dotprod+fp16+lse" PARENT_SCOPE)
+      elseif(WIN32)
+        # Same baseline as Linux, checked at startup by `blender_cpu_check`.
+        set(${_simd_flags} "/clang:-march=armv8.2-a+dotprod+fp16+lse" PARENT_SCOPE)
       else()
         set(${_simd_flags} PARENT_SCOPE)
       endif()

@@ -70,6 +70,7 @@
 #include "BKE_multiresolution.hh"
 #include "BKE_object.hh"
 #include "BKE_paint_bvh.hh"
+#include "BKE_report.hh"
 #include "BKE_sculpt_layer.hh"
 
 #include "DEG_depsgraph.hh"
@@ -365,6 +366,14 @@ static void mesh_free_data(ID *id)
   }
 
   delete mesh->runtime;
+}
+
+static void mesh_sanitize_data(ID *id, ReportList *reports)
+{
+  Mesh *mesh = reinterpret_cast<Mesh *>(id);
+  if (!bke::mesh_validate(*mesh, true)) {
+    BKE_reportf(reports, RPT_WARNING, "Corrected invalid mesh data in '%s'", BKE_id_name(*id));
+  }
 }
 
 static void mesh_foreach_id(ID *id, LibraryForeachIDData *data)
@@ -758,6 +767,7 @@ IDTypeInfo IDType_ID_ME = {
     .init_data = mesh_init_data,
     .copy_data = mesh_copy_data,
     .free_data = mesh_free_data,
+    .sanitize_data = mesh_sanitize_data,
     .make_local = nullptr,
     .foreach_id = mesh_foreach_id,
     .foreach_cache = nullptr,
@@ -2136,6 +2146,7 @@ void BKE_mesh_material_remap(Mesh *mesh, const uint *remap, uint remap_len)
     BM_ITER_MESH (efa, &iter, bm, BM_FACES_OF_MESH) {
       MAT_NR_REMAP(efa->mat_nr);
     }
+    MAT_NR_REMAP(mesh->runtime->edit_mesh->mat_nr);
   }
   else {
     MutableAttributeAccessor attributes = mesh->attributes_for_write();

@@ -197,17 +197,13 @@ class Meshes : Overlay {
       pass.init();
       pass.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_LESS_EQUAL | DRW_STATE_WRITE_DEPTH,
                      state.clipping_plane_count);
-      pass.shader_set(shadeless ? res.shaders->paint_weight.get() :
-                                  res.shaders->paint_weight_fake_shading.get());
+      pass.shader_set(res.shaders->paint_weight.get());
       pass.bind_ubo(OVERLAY_GLOBALS_SLOT, &res.globals_buf);
       pass.bind_ubo(DRW_CLIPPING_UBO_SLOT, &res.clip_planes_buf);
-      pass.bind_texture("colorramp", &res.weight_ramp_tx);
+      pass.bind_texture("color_ramp", &res.weight_ramp_tx);
       pass.push_constant("draw_contours", false);
+      pass.push_constant("shadeless", shadeless);
       pass.push_constant("opacity", state.overlay.weight_paint_mode_opacity);
-      if (!shadeless) {
-        /* Arbitrary light to give a hint of the geometry behind the weights. */
-        pass.push_constant("light_dir", math::normalize(float3(0.0f, 0.5f, 0.86602f)));
-      }
     }
     {
       auto &pass = edit_mesh_analysis_ps_;
@@ -476,7 +472,9 @@ class Meshes : Overlay {
       }
       return true;
     }
-    return false;
+    const bke::AttributeAccessor attributes = mesh_orig->attributes();
+    return attributes.contains("skin_modifier_radius") &&
+           attributes.contains("skin_modifier_root");
   }
 };
 
@@ -839,9 +837,15 @@ class MeshUVs : Overlay {
         active_uv_map);
     const bool has_active_object_uvmap = bke::mesh::is_uv_map(meta_data);
 
-    const bool has_active_edit_uvmap = is_edit_object && CustomData_has_layer_named(&bm->ldata,
-                                                                                    CD_PROP_FLOAT2,
-                                                                                    active_uv_map);
+    const bool has_active_edit_uvmap = [&]() {
+      if (!is_edit_object) {
+        return false;
+      }
+      if (bm) {
+        return CustomData_has_layer_named(&bm->ldata, CD_PROP_FLOAT2, active_uv_map);
+      }
+      return bke::mesh::is_uv_map(mesh_orig.attributes().lookup_meta_data(active_uv_map));
+    }();
 
     ResourceHandleRange res_handle = manager.unique_handle(ob_ref);
 

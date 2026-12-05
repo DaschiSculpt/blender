@@ -117,6 +117,7 @@ void ED_region_do_listen(wmRegionListenerParams *params)
       if (notifier->data == ND_UI_FONT) {
         ui::invalidate_text_wrap_cache(*region);
         ED_region_tag_redraw(region);
+        ED_region_tag_refresh_ui(region);
       }
       break;
   }
@@ -2990,6 +2991,9 @@ void ED_area_newspace(bContext *C, ScrArea *area, int type, const bool skip_regi
       /* put in front of list */
       BLI_remlink(&area->spacedata, sl);
       BLI_addhead(&area->spacedata, sl);
+      if (st && st->on_show) {
+        st->on_show(area);
+      }
     }
     else {
       /* new space */
@@ -3005,6 +3009,9 @@ void ED_area_newspace(bContext *C, ScrArea *area, int type, const bool skip_regi
         }
         area->regionbase = sl->regionbase;
         sl->regionbase.clear_no_delete();
+        if (st->on_show) {
+          st->on_show(area);
+        }
       }
     }
 
