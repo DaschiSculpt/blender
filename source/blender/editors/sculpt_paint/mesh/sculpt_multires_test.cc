@@ -26,6 +26,7 @@
 #include "sculpt_multires.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace blender::ed::sculpt_paint::multires::tests {
@@ -556,6 +557,216 @@ TEST_F(SculptMultiresTest, DISABLED_BenchmarkSwitchGrid128)
 TEST_F(SculptMultiresTest, DISABLED_BenchmarkSwitchGrid32)
 {
   run_switch_grid_benchmark("32x32 grid", 32, 7);
+}
+
+static Mesh *create_t_junction_mesh()
+{
+  Mesh *mesh = BKE_mesh_new_nomain(8, 10, 3, 12);
+
+  MutableSpan<float3> positions = mesh->vert_positions_for_write();
+  positions[0] = float3(0.0f, -1.0f, 0.0f);
+  positions[1] = float3(0.0f, 1.0f, 0.0f);
+  positions[2] = float3(-1.0f, -1.0f, 0.0f);
+  positions[3] = float3(-1.0f, 1.0f, 0.0f);
+  positions[4] = float3(1.0f, -1.0f, 0.0f);
+  positions[5] = float3(1.0f, 1.0f, 0.0f);
+  positions[6] = float3(0.0f, -1.0f, 1.0f);
+  positions[7] = float3(0.0f, 1.0f, 1.0f);
+
+  MutableSpan<int2> edges = mesh->edges_for_write();
+  edges[0] = int2(0, 1);
+  edges[1] = int2(0, 2);
+  edges[2] = int2(2, 3);
+  edges[3] = int2(3, 1);
+  edges[4] = int2(0, 4);
+  edges[5] = int2(4, 5);
+  edges[6] = int2(5, 1);
+  edges[7] = int2(0, 6);
+  edges[8] = int2(6, 7);
+  edges[9] = int2(7, 1);
+
+  MutableSpan<int> face_offsets = mesh->face_offsets_for_write();
+  face_offsets[0] = 0;
+  face_offsets[1] = 4;
+  face_offsets[2] = 8;
+  face_offsets[3] = 12;
+
+  MutableSpan<int> corner_verts = mesh->corner_verts_for_write();
+  MutableSpan<int> corner_edges = mesh->corner_edges_for_write();
+  corner_verts[0] = 0;
+  corner_verts[1] = 1;
+  corner_verts[2] = 3;
+  corner_verts[3] = 2;
+  corner_edges[0] = 0;
+  corner_edges[1] = 3;
+  corner_edges[2] = 2;
+  corner_edges[3] = 1;
+
+  corner_verts[4] = 0;
+  corner_verts[5] = 4;
+  corner_verts[6] = 5;
+  corner_verts[7] = 1;
+  corner_edges[4] = 4;
+  corner_edges[5] = 5;
+  corner_edges[6] = 6;
+  corner_edges[7] = 0;
+
+  corner_verts[8] = 0;
+  corner_verts[9] = 1;
+  corner_verts[10] = 7;
+  corner_verts[11] = 6;
+  corner_edges[8] = 0;
+  corner_edges[9] = 9;
+  corner_edges[10] = 8;
+  corner_edges[11] = 7;
+
+  mesh->tag_topology_changed();
+  return mesh;
+}
+
+static Mesh *create_inconsistent_winding_quads_mesh()
+{
+  Mesh *mesh = BKE_mesh_new_nomain(6, 7, 2, 8);
+
+  MutableSpan<float3> positions = mesh->vert_positions_for_write();
+  positions[0] = float3(-1.0f, -1.0f, 0.0f);
+  positions[1] = float3(0.0f, -1.0f, 0.0f);
+  positions[2] = float3(1.0f, -1.0f, 0.0f);
+  positions[3] = float3(-1.0f, 1.0f, 0.0f);
+  positions[4] = float3(0.0f, 1.0f, 0.0f);
+  positions[5] = float3(1.0f, 1.0f, 0.0f);
+
+  MutableSpan<int2> edges = mesh->edges_for_write();
+  edges[0] = int2(0, 1);
+  edges[1] = int2(1, 2);
+  edges[2] = int2(3, 4);
+  edges[3] = int2(4, 5);
+  edges[4] = int2(0, 3);
+  edges[5] = int2(1, 4);
+  edges[6] = int2(2, 5);
+
+  MutableSpan<int> face_offsets = mesh->face_offsets_for_write();
+  face_offsets[0] = 0;
+  face_offsets[1] = 4;
+  face_offsets[2] = 8;
+
+  MutableSpan<int> corner_verts = mesh->corner_verts_for_write();
+  MutableSpan<int> corner_edges = mesh->corner_edges_for_write();
+  corner_verts[0] = 0;
+  corner_verts[1] = 1;
+  corner_verts[2] = 4;
+  corner_verts[3] = 3;
+  corner_edges[0] = 0;
+  corner_edges[1] = 5;
+  corner_edges[2] = 2;
+  corner_edges[3] = 4;
+
+  corner_verts[4] = 1;
+  corner_verts[5] = 4;
+  corner_verts[6] = 5;
+  corner_verts[7] = 2;
+  corner_edges[4] = 5;
+  corner_edges[5] = 3;
+  corner_edges[6] = 6;
+  corner_edges[7] = 1;
+
+  mesh->tag_topology_changed();
+  return mesh;
+}
+
+TEST_F(SculptMultiresTest, BaseMeshSupportsMultiresRejectsLooseGeometry)
+{
+  Mesh *t_junction = create_t_junction_mesh();
+  EXPECT_TRUE(base_mesh_supports_multires(*t_junction));
+  BKE_id_free(nullptr, t_junction);
+
+  Mesh *faceless = BKE_mesh_new_nomain(2, 1, 0, 0);
+  faceless->edges_for_write()[0] = int2(0, 1);
+  faceless->tag_topology_changed();
+  EXPECT_FALSE(base_mesh_supports_multires(*faceless));
+  BKE_id_free(nullptr, faceless);
+
+  Mesh *loose_vert = BKE_mesh_new_nomain(5, 4, 1, 4);
+  loose_vert->edges_for_write().copy_from({int2(0, 1), int2(1, 2), int2(2, 3), int2(3, 0)});
+  loose_vert->face_offsets_for_write().copy_from({0, 4});
+  loose_vert->corner_verts_for_write().copy_from({0, 1, 2, 3});
+  loose_vert->corner_edges_for_write().copy_from({0, 1, 2, 3});
+  loose_vert->tag_topology_changed();
+  EXPECT_FALSE(base_mesh_supports_multires(*loose_vert));
+  BKE_id_free(nullptr, loose_vert);
+
+  Mesh *loose_edge = BKE_mesh_new_nomain(5, 5, 1, 4);
+  loose_edge->edges_for_write().copy_from(
+      {int2(0, 1), int2(1, 2), int2(2, 3), int2(3, 0), int2(0, 4)});
+  loose_edge->face_offsets_for_write().copy_from({0, 4});
+  loose_edge->corner_verts_for_write().copy_from({0, 1, 2, 3});
+  loose_edge->corner_edges_for_write().copy_from({0, 1, 2, 3});
+  loose_edge->tag_topology_changed();
+  EXPECT_FALSE(base_mesh_supports_multires(*loose_edge));
+  BKE_id_free(nullptr, loose_edge);
+}
+
+TEST_F(SculptMultiresTest, NonManifoldTJunctionTangentSpaceRoundtrip)
+{
+  setup_mesh(create_t_junction_mesh());
+  ASSERT_TRUE(base_mesh_supports_multires(*mesh));
+
+  for (int lvl = 0; lvl < 6; lvl++) {
+    subdivide(*ob);
+  }
+  ASSERT_NE(mesh->multires, nullptr);
+  ASSERT_EQ(mesh->multires->top_level, 6);
+
+  switch_level(*ob, 0);
+  mesh->multires_use_tangent_space = 1;
+
+  MutableSpan<float3> base_pos = mesh->vert_positions_for_write();
+  base_pos[4] += float3(0.25f, -0.1f, 0.2f);
+  base_pos[7] += float3(0.0f, 0.1f, 0.5f);
+
+  for (int lvl = 1; lvl <= 6; lvl++) {
+    switch_level(*ob, lvl);
+  }
+
+  for (const float3 &pos : mesh->multires->top_base_positions()) {
+    EXPECT_TRUE(std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z));
+    EXPECT_GE(pos.x, -1.5f);
+    EXPECT_LE(pos.x, 1.5f);
+    EXPECT_GE(pos.y, -1.5f);
+    EXPECT_LE(pos.y, 1.5f);
+    EXPECT_GE(pos.z, -0.5f);
+    EXPECT_LE(pos.z, 2.0f);
+  }
+}
+
+TEST_F(SculptMultiresTest, InconsistentWindingTangentSpaceRoundtrip)
+{
+  setup_mesh(create_inconsistent_winding_quads_mesh());
+  ASSERT_TRUE(base_mesh_supports_multires(*mesh));
+
+  for (int lvl = 0; lvl < 3; lvl++) {
+    subdivide(*ob);
+  }
+  ASSERT_NE(mesh->multires, nullptr);
+  ASSERT_EQ(mesh->multires->top_level, 3);
+
+  switch_level(*ob, 0);
+  mesh->multires_use_tangent_space = 1;
+
+  for (float3 &pos : mesh->vert_positions_for_write()) {
+    pos = float3(pos.x * 1.2f, pos.y + 0.3f, pos.z + 0.1f);
+  }
+
+  for (int lvl = 1; lvl <= 3; lvl++) {
+    switch_level(*ob, lvl);
+  }
+
+  for (const float3 &pos : mesh->multires->top_base_positions()) {
+    EXPECT_TRUE(std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z));
+    EXPECT_NEAR(pos.z, 0.1f, 1e-4f);
+    EXPECT_GE(pos.x, -1.25f);
+    EXPECT_LE(pos.x, 1.25f);
+  }
 }
 
 }  // namespace blender::ed::sculpt_paint::multires::tests

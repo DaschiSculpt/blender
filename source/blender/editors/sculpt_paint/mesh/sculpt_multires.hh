@@ -38,6 +38,8 @@ void flush(Object &object);
 
 void ensure_curr_storage(Object &object);
 
+bool base_mesh_supports_multires(const Mesh &mesh);
+
 void SCULPT_OT_multires_set_sculpt_level(wmOperatorType *ot);
 void SCULPT_OT_multires_set_view_level(wmOperatorType *ot);
 void SCULPT_OT_multires_set_render_level(wmOperatorType *ot);

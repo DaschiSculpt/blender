@@ -17,6 +17,8 @@
 #include "BLI_math_vector_types.hh"
 #include "BLI_span.hh"
 
+#include <cmath>
+
 namespace blender::bke::multiresolution::tests {
 
 class MultiresolutionTest : public BlenderGTestBase {
@@ -615,6 +617,196 @@ TEST_F(MultiresolutionTest, SubdivideNonQuadLevel1AndLevel2)
                          downsampled_pos_1.as_mutable_span());
 
   EXPECT_EQ_SPAN(downsampled_pos_1.as_span(), subdivided_pos_1.as_span());
+}
+
+static Mesh *create_t_junction_quads_mesh()
+{
+  Mesh *mesh = BKE_mesh_new_nomain(8, 10, 3, 12);
+
+  MutableSpan<float3> positions = mesh->vert_positions_for_write();
+  positions[0] = float3(0.0f, -1.0f, 0.0f);
+  positions[1] = float3(0.0f, 1.0f, 0.0f);
+  positions[2] = float3(-1.0f, -1.0f, 0.0f);
+  positions[3] = float3(-1.0f, 1.0f, 0.0f);
+  positions[4] = float3(1.0f, -1.0f, 0.0f);
+  positions[5] = float3(1.0f, 1.0f, 0.0f);
+  positions[6] = float3(0.0f, -1.0f, 1.0f);
+  positions[7] = float3(0.0f, 1.0f, 1.0f);
+
+  MutableSpan<int2> edges = mesh->edges_for_write();
+  edges[0] = int2(0, 1);
+  edges[1] = int2(0, 2);
+  edges[2] = int2(2, 3);
+  edges[3] = int2(3, 1);
+  edges[4] = int2(0, 4);
+  edges[5] = int2(4, 5);
+  edges[6] = int2(5, 1);
+  edges[7] = int2(0, 6);
+  edges[8] = int2(6, 7);
+  edges[9] = int2(7, 1);
+
+  MutableSpan<int> face_offsets = mesh->face_offsets_for_write();
+  face_offsets[0] = 0;
+  face_offsets[1] = 4;
+  face_offsets[2] = 8;
+  face_offsets[3] = 12;
+
+  MutableSpan<int> corner_verts = mesh->corner_verts_for_write();
+  MutableSpan<int> corner_edges = mesh->corner_edges_for_write();
+  corner_verts[0] = 0;
+  corner_verts[1] = 1;
+  corner_verts[2] = 3;
+  corner_verts[3] = 2;
+  corner_edges[0] = 0;
+  corner_edges[1] = 3;
+  corner_edges[2] = 2;
+  corner_edges[3] = 1;
+
+  corner_verts[4] = 0;
+  corner_verts[5] = 4;
+  corner_verts[6] = 5;
+  corner_verts[7] = 1;
+  corner_edges[4] = 4;
+  corner_edges[5] = 5;
+  corner_edges[6] = 6;
+  corner_edges[7] = 0;
+
+  corner_verts[8] = 0;
+  corner_verts[9] = 1;
+  corner_verts[10] = 7;
+  corner_verts[11] = 6;
+  corner_edges[8] = 0;
+  corner_edges[9] = 9;
+  corner_edges[10] = 8;
+  corner_edges[11] = 7;
+
+  mesh->tag_topology_changed();
+  return mesh;
+}
+
+static Mesh *create_bowtie_triangles_mesh()
+{
+  Mesh *mesh = BKE_mesh_new_nomain(5, 6, 2, 6);
+
+  MutableSpan<float3> positions = mesh->vert_positions_for_write();
+  positions[0] = float3(0.0f, 0.0f, 0.0f);
+  positions[1] = float3(-1.0f, -1.0f, 0.0f);
+  positions[2] = float3(-1.0f, 1.0f, 0.0f);
+  positions[3] = float3(1.0f, -1.0f, 0.0f);
+  positions[4] = float3(1.0f, 1.0f, 0.0f);
+
+  MutableSpan<int2> edges = mesh->edges_for_write();
+  edges[0] = int2(0, 1);
+  edges[1] = int2(1, 2);
+  edges[2] = int2(2, 0);
+  edges[3] = int2(0, 3);
+  edges[4] = int2(3, 4);
+  edges[5] = int2(4, 0);
+
+  MutableSpan<int> face_offsets = mesh->face_offsets_for_write();
+  face_offsets[0] = 0;
+  face_offsets[1] = 3;
+  face_offsets[2] = 6;
+
+  MutableSpan<int> corner_verts = mesh->corner_verts_for_write();
+  MutableSpan<int> corner_edges = mesh->corner_edges_for_write();
+  corner_verts[0] = 0;
+  corner_verts[1] = 1;
+  corner_verts[2] = 2;
+  corner_edges[0] = 0;
+  corner_edges[1] = 1;
+  corner_edges[2] = 2;
+
+  corner_verts[3] = 0;
+  corner_verts[4] = 3;
+  corner_verts[5] = 4;
+  corner_edges[3] = 3;
+  corner_edges[4] = 4;
+  corner_edges[5] = 5;
+
+  mesh->tag_topology_changed();
+  return mesh;
+}
+
+TEST_F(MultiresolutionTest, SubdivideNonManifoldTJunctionQuads)
+{
+  mesh = create_t_junction_quads_mesh();
+  mesh->multires = BKE_multiresolution_create(*mesh);
+  Multiresolution &multires = *mesh->multires;
+
+  EXPECT_TRUE(multires.base_all_quads);
+
+  for (const int lvl : {1, 2, 6}) {
+    const BaseTopology base_topo = multires.get_base_topology(*mesh, lvl);
+    const Offsets offsets = ensure_test_bvh_partition(multires, lvl, *mesh, base_topo);
+    const int grid_size = Multiresolution::grid_size(lvl - multires.base_level(lvl));
+    const int total_verts = base_topo.verts_num + base_topo.edges_num * grid_size +
+                            base_topo.faces.size() * grid_size * grid_size;
+
+    Array<float3> subdivided_pos(total_verts);
+    multires.subdivide_base_to(*mesh,
+                               lvl,
+                               offsets,
+                               mesh->vert_positions(),
+                               subdivided_pos.as_mutable_span(),
+                               false /* linear */);
+
+    for (const float3 &pos : subdivided_pos) {
+      EXPECT_TRUE(std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z));
+      EXPECT_GE(pos.x, -1.0f - 1e-5f);
+      EXPECT_LE(pos.x, 1.0f + 1e-5f);
+      EXPECT_GE(pos.y, -1.0f - 1e-5f);
+      EXPECT_LE(pos.y, 1.0f + 1e-5f);
+      EXPECT_GE(pos.z, -1e-5f);
+      EXPECT_LE(pos.z, 1.0f + 1e-5f);
+    }
+
+    if (lvl <= 2) {
+      EXPECT_NEAR(subdivided_pos[offsets.verts[0]].x, 0.0f, 1e-6f);
+      EXPECT_NEAR(subdivided_pos[offsets.verts[0]].y, -1.0f, 1e-6f);
+      EXPECT_NEAR(subdivided_pos[offsets.verts[0]].z, 0.0f, 1e-6f);
+      for (const int k : IndexRange(grid_size)) {
+        const float3 &seam_pos = subdivided_pos[offsets.edges[0] + k];
+        EXPECT_NEAR(seam_pos.x, 0.0f, 1e-5f);
+        EXPECT_NEAR(seam_pos.z, 0.0f, 1e-5f);
+      }
+    }
+  }
+}
+
+TEST_F(MultiresolutionTest, SubdivideNonManifoldBowtieTriangles)
+{
+  mesh = create_bowtie_triangles_mesh();
+  mesh->multires = BKE_multiresolution_create(*mesh);
+  Multiresolution &multires = *mesh->multires;
+
+  EXPECT_FALSE(multires.base_all_quads);
+
+  for (const int lvl : {1, 2}) {
+    const BaseTopology base_topo = multires.get_base_topology(*mesh, lvl);
+    const Offsets offsets = ensure_test_bvh_partition(multires, lvl, *mesh, base_topo);
+    const int grid_size = Multiresolution::grid_size(lvl - multires.base_level(lvl));
+    const int total_verts = base_topo.verts_num + base_topo.edges_num * grid_size +
+                            base_topo.faces.size() * grid_size * grid_size;
+
+    Array<float3> subdivided_pos(total_verts);
+    multires.subdivide_base_to(*mesh,
+                               lvl,
+                               offsets,
+                               mesh->vert_positions(),
+                               subdivided_pos.as_mutable_span(),
+                               false /* linear */);
+
+    for (const float3 &pos : subdivided_pos) {
+      EXPECT_TRUE(std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z));
+      EXPECT_NEAR(pos.z, 0.0f, 1e-6f);
+      EXPECT_GE(pos.x, -1.0f - 1e-5f);
+      EXPECT_LE(pos.x, 1.0f + 1e-5f);
+    }
+
+    EXPECT_NEAR(subdivided_pos[offsets.verts[0]].x, 0.0f, 1e-6f);
+    EXPECT_NEAR(subdivided_pos[offsets.verts[0]].y, 0.0f, 1e-6f);
+  }
 }
 
 }  // namespace blender::bke::multiresolution::tests

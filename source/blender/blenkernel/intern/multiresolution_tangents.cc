@@ -978,6 +978,13 @@ static void calc_edge_tangents(const int edge_idx,
   }
   else {
     const auto [left, right] = order_adjacent_faces_for_edge(edge_idx, adj_faces, base_topo);
+    if (left.reversed == right.reversed) {
+      r_t1_old.fill(float3(0.0f));
+      r_t2_old.fill(float3(0.0f));
+      r_t1_new.fill(float3(0.0f));
+      r_t2_new.fill(float3(0.0f));
+      return;
+    }
     auto eval_smooth = [&](const Span<float3> smooth,
                            const MutableSpan<float3> r_t1,
                            const MutableSpan<float3> r_t2) {
@@ -1037,6 +1044,9 @@ template<typename OffsetPolicy> void calc_tangents_borders(const Context<OffsetP
           if (adj_faces.size() == 2) {
             const auto [left,
                         right] = order_adjacent_faces_for_edge(edge_idx, adj_faces, base_topo);
+            if (left.reversed == right.reversed) {
+              return {};
+            }
             const std::array<int, 3> left_side = gather_border_side_indices_lvl1(left, ctx);
             const std::array<int, 3> right_side = gather_border_side_indices_lvl1(right, ctx);
             auto eval = [&](const Span<float3> smooth) {

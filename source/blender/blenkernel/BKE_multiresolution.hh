@@ -54,6 +54,34 @@ struct OffsetsSpan {
   }
 };
 
+struct GridInnerBorderRange {
+  int start;
+  int stride;
+
+  int operator[](const int k) const
+  {
+    return start + k * stride;
+  }
+};
+
+inline GridInnerBorderRange grid_inner_border_range(const int grid_offset,
+                                                    const int local_edge,
+                                                    const bool reverse,
+                                                    const int grid_size)
+{
+  if (grid_size == 1) {
+    return {grid_offset, 0};
+  }
+  const bool need_reverse = (local_edge >= 2) ^ reverse;
+  const int base_stride = (local_edge & 1) ? grid_size : 1;
+  const int edge_offset = (local_edge == 1) ? (grid_size - 1) :
+                          (local_edge == 2) ? (grid_size * (grid_size - 1)) :
+                                              0;
+  const int start = grid_offset + edge_offset + (need_reverse ? (grid_size - 1) * base_stride : 0);
+  const int stride = need_reverse ? -base_stride : base_stride;
+  return {start, stride};
+}
+
 struct BaseTopology {
 
   BaseTopology() {}

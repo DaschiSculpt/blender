@@ -1758,10 +1758,29 @@ void calc_normals_multires_node(const bke::multiresolution::BaseTopology &base_t
 
   const Span<int> node_edges = node.edges();
 
+  struct EdgeFaceBorder {
+    bke::multiresolution::GridInnerBorderRange border;
+    bool is_reversed;
+  };
+  auto get_face_border = [&](const int face_idx, const int edge_idx) -> EdgeFaceBorder {
+    const IndexRange face_range = base_faces[face_idx];
+    const Span<int> face_edges = base_corner_edges.slice(face_range);
+    const int local_idx = face_edges.first_index(edge_idx);
+    const bool is_reversed = face_edge_reversed[face_range.start() + local_idx];
+    return {bke::multiresolution::grid_inner_border_range(
+                offsets.faces[face_idx], local_idx, is_reversed, grid_size),
+            is_reversed};
+  };
+
   for (const int j : node_edges.index_range()) {
     const int edge_idx = node_edges[j];
     const Span<int> adj_faces = base_edge_to_faces[edge_idx];
     const int edge_offset = node_verts.size() + j * grid_size;
+    if (adj_faces.is_empty()) {
+      r_node_normals.slice(edge_offset, grid_size).fill(float3(0.0f));
+      continue;
+    }
+
     const Span<float3> edge_internal_verts = positions.slice(node.offset() + edge_offset,
                                                              grid_size);
     const int2 edge = base_edges[edge_idx];
@@ -1769,75 +1788,7 @@ void calc_normals_multires_node(const bke::multiresolution::BaseTopology &base_t
     const float3 v1 = positions[offsets.verts[edge[1]]];
     const float3 right_first = grid_size > 1 ? edge_internal_verts[1] : v1;
 
-    if (adj_faces.size() == 2) {
-      int grid_offset[2];
-      int local_idx[2];
-      bool is_reversed[2];
-
-      for (int f = 0; f < 2; f++) {
-        const int face_idx = adj_faces[f];
-        const IndexRange face_range = base_faces[face_idx];
-        const int corner_start = face_range.start();
-        const Span<int> face_edges = base_corner_edges.slice(face_range);
-        local_idx[f] = face_edges.first_index(edge_idx);
-        is_reversed[f] = face_edge_reversed[corner_start + local_idx[f]];
-        grid_offset[f] = offsets.faces[face_idx];
-      }
-
-      int left_inner_border_idx = 0;
-      int right_inner_border_idx = 1;
-      for (int f = 0; f < 2; f++) {
-        if (is_reversed[f]) {
-          right_inner_border_idx = f;
-          left_inner_border_idx = 1 - f;
-        }
-      }
-      const int left = left_inner_border_idx;
-      const int right = right_inner_border_idx;
-
-      const float3 left_first = positions[Multiresolution::grid_inner_border_index(
-          grid_offset[left], local_idx[left], is_reversed[left], grid_size, 0)];
-      const float3 right_first_inner = positions[Multiresolution::grid_inner_border_index(
-          grid_offset[right], local_idx[right], is_reversed[right], grid_size, 0)];
-      r_node_normals[edge_offset] = math::normalize(
-          math::cross(right_first_inner - left_first, right_first - v0));
-
-      for (int k = 1; k < grid_size - 1; k++) {
-        const float3 left_pos = positions[Multiresolution::grid_inner_border_index(
-            grid_offset[left], local_idx[left], is_reversed[left], grid_size, k)];
-        const float3 right_pos = positions[Multiresolution::grid_inner_border_index(
-            grid_offset[right], local_idx[right], is_reversed[right], grid_size, k)];
-        r_node_normals[edge_offset + k] = math::normalize(math::cross(
-            right_pos - left_pos, edge_internal_verts[k + 1] - edge_internal_verts[k - 1]));
-      }
-
-      if (grid_size > 1) {
-        const int last = grid_size - 1;
-        const float3 left_last = positions[Multiresolution::grid_inner_border_index(
-            grid_offset[left], local_idx[left], is_reversed[left], grid_size, last)];
-        const float3 right_last = positions[Multiresolution::grid_inner_border_index(
-            grid_offset[right], local_idx[right], is_reversed[right], grid_size, last)];
-        r_node_normals[edge_offset + last] = math::normalize(
-            math::cross(right_last - left_last, v1 - edge_internal_verts[last - 1]));
-      }
-    }
-    else if (adj_faces.size() == 1) {
-      const int face_idx = adj_faces[0];
-      const IndexRange face_range = base_faces[face_idx];
-      const int corner_start = face_range.start();
-      const Span<int> face_edges = base_corner_edges.slice(face_range);
-      const int local_idx = face_edges.first_index(edge_idx);
-
-      const bool is_reversed = face_edge_reversed[corner_start + local_idx];
-      const int offset = offsets.faces[face_idx];
-
-      auto get_cross_tangent = [&](const int k) {
-        const float3 inner_pos = positions[Multiresolution::grid_inner_border_index(
-            offset, local_idx, is_reversed, grid_size, k)];
-        return is_reversed ? (inner_pos - edge_internal_verts[k]) :
-                             (edge_internal_verts[k] - inner_pos);
-      };
-
+    auto calc_edge_normals = [&](auto &&get_cross_tangent) {
       r_node_normals[edge_offset] = math::normalize(
           math::cross(get_cross_tangent(0), right_first - v0));
 
@@ -1851,6 +1802,56 @@ void calc_normals_multires_node(const bke::multiresolution::BaseTopology &base_t
         r_node_normals[edge_offset + last] = math::normalize(
             math::cross(get_cross_tangent(last), v1 - edge_internal_verts[last - 1]));
       }
+    };
+
+    if (adj_faces.size() == 2) {
+      const EdgeFaceBorder b0 = get_face_border(adj_faces[0], edge_idx);
+      const EdgeFaceBorder b1 = get_face_border(adj_faces[1], edge_idx);
+
+      if (b0.is_reversed != b1.is_reversed) {
+        const auto left = b0.is_reversed ? b1.border : b0.border;
+        const auto right = b0.is_reversed ? b0.border : b1.border;
+        calc_edge_normals([&](const int k) { return positions[right[k]] - positions[left[k]]; });
+      }
+      else if (b0.is_reversed) {
+        calc_edge_normals([&](const int k) {
+          const float3 p = edge_internal_verts[k];
+          return (positions[b0.border[k]] - p) + (positions[b1.border[k]] - p);
+        });
+      }
+      else {
+        calc_edge_normals([&](const int k) {
+          const float3 p = edge_internal_verts[k];
+          return (p - positions[b0.border[k]]) + (p - positions[b1.border[k]]);
+        });
+      }
+    }
+    else if (adj_faces.size() == 1) {
+      const EdgeFaceBorder b = get_face_border(adj_faces[0], edge_idx);
+      if (b.is_reversed) {
+        calc_edge_normals(
+            [&](const int k) { return positions[b.border[k]] - edge_internal_verts[k]; });
+      }
+      else {
+        calc_edge_normals(
+            [&](const int k) { return edge_internal_verts[k] - positions[b.border[k]]; });
+      }
+    }
+    else {
+      Vector<EdgeFaceBorder, 8> borders;
+      borders.reserve(adj_faces.size());
+      for (const int face_idx : adj_faces) {
+        borders.append(get_face_border(face_idx, edge_idx));
+      }
+      calc_edge_normals([&](const int k) {
+        const float3 p = edge_internal_verts[k];
+        float3 sum_cross_tangent(0.0f);
+        for (const EdgeFaceBorder &b : borders) {
+          const float3 inner_pos = positions[b.border[k]];
+          sum_cross_tangent += b.is_reversed ? (inner_pos - p) : (p - inner_pos);
+        }
+        return sum_cross_tangent;
+      });
     }
   }
 

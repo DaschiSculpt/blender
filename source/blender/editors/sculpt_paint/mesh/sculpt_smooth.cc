@@ -100,10 +100,13 @@ static void neighbor_data_average_vert_multires_impl(
   BLI_assert(verts.size() == dst.size());
   const Span<int2> base_edges = base_topo.edges;
   const GroupedSpan<int> vert_to_edges = base_topo.vert_to_edge_map;
+  const BitSpan boundary_verts = base_topo.boundary_verts;
+  const BitSpan boundary_edges = base_topo.boundary_edges;
+  const bool has_boundary_info = !boundary_verts.is_empty() && !boundary_edges.is_empty();
 
   for (const int i : verts.index_range()) {
     const int vert = verts[i];
-    Span<int> edges = vert_to_edges[vert];
+    const Span<int> edges = vert_to_edges[vert];
     const int self_idx = vert_offsets[vert];
     if constexpr (UseHidden) {
       if (hidden[self_idx]) {
@@ -115,35 +118,47 @@ static void neighbor_data_average_vert_multires_impl(
       dst[i] = attr[self_idx];
       continue;
     }
-    if (!base_topo.boundary_verts.is_empty() && base_topo.boundary_verts[vert]) {
+    if (has_boundary_info && boundary_verts[vert]) {
       if (edges.size() == 2) {
         dst[i] = attr[self_idx];
         continue;
       }
-      T sum = T(0.0f);
-      int count = 0;
+      int boundary_edge_count = 0;
+      int boundary_edge_indices[2] = {-1, -1};
       for (const int edge_idx : edges) {
-        const bool is_boundary_edge = base_topo.boundary_edges.is_empty() ?
-                                          false :
-                                          bool(base_topo.boundary_edges[edge_idx]);
-        if (!is_boundary_edge) {
-          continue;
-        }
-        const int offset = base_edges[edge_idx][0] == vert ? 0 : grid_size - 1;
-        const int neighbor_idx = edge_offsets[edge_idx] + offset;
-        if constexpr (UseHidden) {
-          if (hidden[neighbor_idx]) {
-            continue;
+        if (boundary_edges[edge_idx]) {
+          if (boundary_edge_count < 2) {
+            boundary_edge_indices[boundary_edge_count] = edge_idx;
+          }
+          boundary_edge_count++;
+          if (boundary_edge_count > 2) {
+            break;
           }
         }
-        sum += attr[neighbor_idx];
-        count++;
       }
-      if (count == 0) {
+      if (boundary_edge_count != 2) {
         dst[i] = attr[self_idx];
+        continue;
+      }
+      const int e0 = boundary_edge_indices[0];
+      const int e1 = boundary_edge_indices[1];
+      const int n0 = edge_offsets[e0] + (base_edges[e0][0] == vert ? 0 : grid_size - 1);
+      const int n1 = edge_offsets[e1] + (base_edges[e1][0] == vert ? 0 : grid_size - 1);
+      if constexpr (!UseHidden) {
+        dst[i] = (attr[n0] + attr[n1]) * 0.5f;
       }
       else {
-        dst[i] = sum / count;
+        T sum = T(0.0f);
+        int count = 0;
+        if (!hidden[n0]) {
+          sum += attr[n0];
+          count++;
+        }
+        if (!hidden[n1]) {
+          sum += attr[n1];
+          count++;
+        }
+        dst[i] = (count == 0) ? attr[self_idx] : (sum / count);
       }
       continue;
     }
@@ -216,8 +231,15 @@ static void neighbor_data_average_edge_multires_impl(
   const GroupedSpan<int> edge_to_faces = base_topo.edge_to_face_map;
   const BitSpan face_edge_reversed = base_topo.face_edge_reversed;
 
-  Array<T> inner_border_a(grid_size);
-  Array<T> inner_border_b(grid_size);
+  auto get_face_border = [&](const int face_idx, const int edge_idx) {
+    const IndexRange face_range = base_faces[face_idx];
+    const Span<int> face_edges = corner_edges.slice(face_range);
+    const int local_idx = face_edges.first_index(edge_idx);
+    const bool is_reversed = face_edge_reversed[face_range.start() + local_idx];
+    return bke::multiresolution::grid_inner_border_range(
+        face_offsets[face_idx], local_idx, is_reversed, grid_size);
+  };
+
   int dst_offset = 0;
   int edge_offset = edges_offset;
 
@@ -229,9 +251,59 @@ static void neighbor_data_average_edge_multires_impl(
     const T v0 = attr[v0_idx];
     const T v1 = attr[v1_idx];
     const Span<int> adj_faces = edge_to_faces[edge_idx];
-    const bool is_boundary = (adj_faces.size() < 2);
     const Span<T> curr_edge_verts = attr.slice(edge_offset, grid_size);
-    if (is_boundary) {
+
+    [[maybe_unused]] auto average_edge_with_hidden = [&](auto &&add_face_neighbors) {
+      for (int k = 0; k < grid_size; k++) {
+        if (hidden[edge_offset + k]) {
+          dst[dst_offset++] = curr_edge_verts[k];
+          continue;
+        }
+        const int prev_idx = (k == 0) ? v0_idx : edge_offset + k - 1;
+        const int next_idx = (k == grid_size - 1) ? v1_idx : edge_offset + k + 1;
+        const T prev = (k == 0) ? v0 : curr_edge_verts[k - 1];
+        const T next = (k == grid_size - 1) ? v1 : curr_edge_verts[k + 1];
+        T sum = T(0.0f);
+        int count = 0;
+        if (!hidden[prev_idx]) {
+          sum += prev;
+          count++;
+        }
+        if (!hidden[next_idx]) {
+          sum += next;
+          count++;
+        }
+        add_face_neighbors(k, sum, count);
+        dst[dst_offset++] = (count == 0) ? curr_edge_verts[k] : (sum / count);
+      }
+    };
+
+    if (adj_faces.size() == 2) {
+      const auto border_a = get_face_border(adj_faces[0], edge_idx);
+      const auto border_b = get_face_border(adj_faces[1], edge_idx);
+      if constexpr (!UseHidden) {
+        for (int k = 0; k < grid_size; k++) {
+          const T prev = (k == 0) ? v0 : curr_edge_verts[k - 1];
+          const T next = (k == grid_size - 1) ? v1 : curr_edge_verts[k + 1];
+          dst[dst_offset++] = (prev + next + attr[border_a[k]] + attr[border_b[k]]) * 0.25f;
+        }
+      }
+      else {
+        average_edge_with_hidden([&](const int k, T &sum, int &count) {
+          const int idx_a = border_a[k];
+          const int idx_b = border_b[k];
+          if (!hidden[idx_a]) {
+            sum += attr[idx_a];
+            count++;
+          }
+          if (!hidden[idx_b]) {
+            sum += attr[idx_b];
+            count++;
+          }
+        });
+      }
+    }
+    else if (adj_faces.size() < 2) {
       if constexpr (!UseHidden) {
         for (int k = 0; k < grid_size; k++) {
           const T prev = (k == 0) ? v0 : curr_edge_verts[k - 1];
@@ -240,111 +312,37 @@ static void neighbor_data_average_edge_multires_impl(
         }
       }
       else {
+        average_edge_with_hidden([&](const int /*k*/, T & /*sum*/, int & /*count*/) {});
+      }
+    }
+    else {
+      Vector<bke::multiresolution::GridInnerBorderRange, 8> adj_borders;
+      adj_borders.reserve(adj_faces.size());
+      for (const int face_idx : adj_faces) {
+        adj_borders.append(get_face_border(face_idx, edge_idx));
+      }
+      if constexpr (!UseHidden) {
+        const float inv_count = 1.0f / float(2 + adj_borders.size());
         for (int k = 0; k < grid_size; k++) {
-          if (hidden[edge_offset + k]) {
-            dst[dst_offset++] = curr_edge_verts[k];
-            continue;
-          }
-          const int prev_idx = (k == 0) ? v0_idx : edge_offset + k - 1;
-          const int next_idx = (k == grid_size - 1) ? v1_idx : edge_offset + k + 1;
           const T prev = (k == 0) ? v0 : curr_edge_verts[k - 1];
           const T next = (k == grid_size - 1) ? v1 : curr_edge_verts[k + 1];
-          T sum = T(0.0f);
-          int count = 0;
-          if (!hidden[prev_idx]) {
-            sum += prev;
-            count++;
+          T sum = prev + next;
+          for (const auto &border : adj_borders) {
+            sum += attr[border[k]];
           }
-          if (!hidden[next_idx]) {
-            sum += next;
-            count++;
-          }
-          if (count == 0) {
-            dst[dst_offset++] = curr_edge_verts[k];
-          }
-          else {
-            dst[dst_offset++] = sum / count;
-          }
+          dst[dst_offset++] = sum * inv_count;
         }
       }
-      edge_offset += grid_size;
-      continue;
-    }
-
-    int face_idx_a, local_a;
-    bool reversed_a;
-    {
-      face_idx_a = adj_faces[0];
-      const IndexRange face_range = base_faces[face_idx_a];
-      const Span<int> face_edges = corner_edges.slice(face_range);
-
-      local_a = face_edges.first_index(edge_idx);
-      reversed_a = face_edge_reversed[face_range.start() + local_a];
-      multires.grid_inner_border<T>(
-          face_offsets[face_idx_a], local_a, reversed_a, attr, inner_border_a);
-    }
-
-    int face_idx_b, local_b;
-    bool reversed_b;
-    {
-      face_idx_b = adj_faces[1];
-      const IndexRange face_range = base_faces[face_idx_b];
-      const Span<int> face_edges = corner_edges.slice(face_range);
-
-      local_b = face_edges.first_index(edge_idx);
-      reversed_b = face_edge_reversed[face_range.start() + local_b];
-      multires.grid_inner_border<T>(
-          face_offsets[face_idx_b], local_b, reversed_b, attr, inner_border_b);
-    }
-
-    if constexpr (!UseHidden) {
-      for (int k = 0; k < grid_size; k++) {
-        const T prev = (k == 0) ? v0 : curr_edge_verts[k - 1];
-        const T next = (k == grid_size - 1) ? v1 : curr_edge_verts[k + 1];
-        dst[dst_offset++] = (prev + next + inner_border_a[k] + inner_border_b[k]) * 0.25f;
-      }
-      edge_offset += grid_size;
-      continue;
-    }
-
-    const int grid_offset_a = face_offsets[face_idx_a];
-    const int grid_offset_b = face_offsets[face_idx_b];
-    for (int k = 0; k < grid_size; k++) {
-      if (hidden[edge_offset + k]) {
-        dst[dst_offset++] = curr_edge_verts[k];
-        continue;
-      }
-      const int prev_idx = (k == 0) ? v0_idx : edge_offset + k - 1;
-      const int next_idx = (k == grid_size - 1) ? v1_idx : edge_offset + k + 1;
-      const int idx_a = Multiresolution::grid_inner_border_index(
-          grid_offset_a, local_a, reversed_a, grid_size, k);
-      const int idx_b = Multiresolution::grid_inner_border_index(
-          grid_offset_b, local_b, reversed_b, grid_size, k);
-      const T prev = (k == 0) ? v0 : curr_edge_verts[k - 1];
-      const T next = (k == grid_size - 1) ? v1 : curr_edge_verts[k + 1];
-      T sum = T(0.0f);
-      int count = 0;
-      if (!hidden[prev_idx]) {
-        sum += prev;
-        count++;
-      }
-      if (!hidden[next_idx]) {
-        sum += next;
-        count++;
-      }
-      if (!hidden[idx_a]) {
-        sum += inner_border_a[k];
-        count++;
-      }
-      if (!hidden[idx_b]) {
-        sum += inner_border_b[k];
-        count++;
-      }
-      if (count == 0) {
-        dst[dst_offset++] = curr_edge_verts[k];
-      }
       else {
-        dst[dst_offset++] = sum / count;
+        average_edge_with_hidden([&](const int k, T &sum, int &count) {
+          for (const auto &border : adj_borders) {
+            const int idx = border[k];
+            if (!hidden[idx]) {
+              sum += attr[idx];
+              count++;
+            }
+          }
+        });
       }
     }
 
@@ -1227,6 +1225,10 @@ void calc_relaxed_translations_multires(const Object &object,
         return !boundary::vert_is_boundary(
             neighbor, base_topo.boundary_verts, base_topo.boundary_edges);
       });
+      if (neighbors.size() > 2) {
+        translations[node_vert] = float3(0);
+        return;
+      }
     }
 
     if (filter_boundary_face_sets) {
@@ -1245,13 +1247,13 @@ void calc_relaxed_translations_multires(const Object &object,
     float3 normal;
     if (is_boundary && neighbors.size() == 2) {
       normal = calc_boundary_normal_corner(node_positions[node_vert], neighbors);
-      if (math::is_zero(normal)) {
-        translations[node_vert] = float3(0);
-        return;
-      }
     }
     else {
       normal = node_normals[node_vert];
+    }
+    if (math::is_zero(normal)) {
+      translations[node_vert] = float3(0);
+      return;
     }
 
     const float3 translation = translation_to_plane(

@@ -1705,8 +1705,11 @@ static wmOperatorStatus multires_switch_up_exec(bContext *C, wmOperator *op)
   return multires_switch_step(C, op, 1);
 }
 
-static bool base_mesh_is_manifold(const Mesh &mesh)
+bool base_mesh_supports_multires(const Mesh &mesh)
 {
+  if (mesh.faces_num == 0) {
+    return false;
+  }
   if (!mesh.loose_verts().is_empty()) {
     return false;
   }
@@ -1715,14 +1718,6 @@ static bool base_mesh_is_manifold(const Mesh &mesh)
   }
   if (!mesh.verts_no_face().is_empty()) {
     return false;
-  }
-
-  const GroupedSpan<int> edge_to_face = mesh.edge_to_face_map();
-  for (const int edge_idx : IndexRange(mesh.edges_num)) {
-    const int face_count = edge_to_face[edge_idx].size();
-    if (face_count != 1 && face_count != 2) {
-      return false;
-    }
   }
 
   return true;
@@ -1746,8 +1741,10 @@ static wmOperatorStatus multires_subdiv_exec(bContext *C, wmOperator *op)
     return OPERATOR_CANCELLED;
   }
 
-  if (!mesh.multires && !base_mesh_is_manifold(mesh)) {
-    BKE_report(op->reports, RPT_ERROR, "Multiresolution only supports manifold meshes.");
+  if (!mesh.multires && !base_mesh_supports_multires(mesh)) {
+    BKE_report(op->reports,
+               RPT_ERROR,
+               "Multiresolution does not support loose geometry or faceless meshes.");
     return OPERATOR_CANCELLED;
   }
 

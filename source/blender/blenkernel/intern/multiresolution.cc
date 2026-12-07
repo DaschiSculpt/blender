@@ -2439,7 +2439,7 @@ void subdivide_borders(const int lvl,
         const Span<int> edge_faces = edge_to_faces[edge_idx];
         const T v1 = in_attr[in_vert_offsets[edge[0]]];
         const T v2 = in_attr[in_vert_offsets[edge[1]]];
-        if (edge_faces.size() == 1) {
+        if (edge_faces.size() != 2) {
           out_attr[out_offsets[edge_idx]] = (v1 + v2) * 0.5f;
         }
         else {
@@ -2466,7 +2466,7 @@ void subdivide_borders(const int lvl,
 
           const Span<int> adj_faces = edge_to_faces[edge_idx];
 
-          if (adj_faces.size() == 1) {
+          if (adj_faces.size() != 2) {
             T mid_prev = in_attr[in_vert_offsets[edge[0]]];
             const T v1 = in_attr[in_vert_offsets[edge[1]]];
 
@@ -2548,46 +2548,63 @@ void subdivide_base(const int lvl,
   const Span<int> corner_to_face = base_topo.corner_to_face_map;
   const GroupedSpan<int> vert_to_corners = base_topo.vert_to_corner_map;
   const GroupedSpan<int> vert_to_edges = base_topo.vert_to_edge_map;
-  const BitSpan boundary_vert = base_topo.boundary_verts;
-  const BitSpan boundary_edge = base_topo.boundary_edges;
+  const GroupedSpan<int> edge_to_faces = base_topo.edge_to_face_map;
+
+  auto eval_vert = [&](const int i, auto get_edge_neighbor, auto eval_interior) {
+    const Span<int> vert_edges = vert_to_edges[i];
+    const Span<int> vert_corners = vert_to_corners[i];
+
+    int crease_count = 0;
+    int crease_edges[2] = {-1, -1};
+    for (const int edge_idx : vert_edges) {
+      if (edge_to_faces[edge_idx].size() != 2) {
+        if (crease_count < 2) {
+          crease_edges[crease_count] = edge_idx;
+        }
+        crease_count++;
+      }
+    }
+
+    if (crease_count == 2) {
+      const T sum = get_edge_neighbor(crease_edges[0]) + get_edge_neighbor(crease_edges[1]);
+      out_attr[out_offsets[i]] = sum * 0.125f + in_attr[in_vert_offsets[i]] * 0.75f;
+      return;
+    }
+
+    if (crease_count != 0 || vert_edges.size() != vert_corners.size()) {
+      out_attr[out_offsets[i]] = in_attr[in_vert_offsets[i]];
+      return;
+    }
+
+    eval_interior(vert_edges, vert_corners);
+  };
 
   if (lvl == 0) {
     threading::parallel_for(IndexRange(base_topo.verts_num), 1024, [&](const IndexRange range) {
       for (const int i : range) {
-        if (boundary_vert[i]) {
-          T sum(0.0f);
-          for (const int edge_idx : vert_to_edges[i]) {
-            if (boundary_edge[edge_idx]) {
-              const int2 edge = edges[edge_idx];
-              const int other = edge[0] == i ? edge[1] : edge[0];
-              sum += in_attr[in_vert_offsets[other]];
-            }
-          }
-          out_attr[out_offsets[i]] = sum * 0.125f + in_attr[in_vert_offsets[i]] * 0.75f;
-          continue;
-        }
-
-        const Span<int> vert_edges = vert_to_edges[i];
-        T sum_edges(0.0f);
-
-        for (const int edge_idx : vert_edges) {
+        auto get_edge_neighbor = [&](const int edge_idx) -> T {
           const int2 edge = edges[edge_idx];
           const int other = (edge[0] == i) ? edge[1] : edge[0];
-          sum_edges += in_attr[in_vert_offsets[other]];
-        }
+          return in_attr[in_vert_offsets[other]];
+        };
+        eval_vert(
+            i, get_edge_neighbor, [&](const Span<int> vert_edges, const Span<int> vert_corners) {
+              T sum_edges(0.0f);
+              for (const int edge_idx : vert_edges) {
+                sum_edges += get_edge_neighbor(edge_idx);
+              }
 
-        const Span<int> vert_corners = vert_to_corners[i];
-        T sum_faces(0.0f);
+              T sum_faces(0.0f);
+              for (const int corner : vert_corners) {
+                const int face_idx = corner_to_face[corner];
+                sum_faces += out_attr[out_face_offsets[face_idx]];
+              }
 
-        for (const int corner : vert_corners) {
-          const int face_idx = corner_to_face[corner];
-          sum_faces += out_attr[out_face_offsets[face_idx]];
-        }
-
-        const float n = float(vert_edges.size());
-        out_attr[out_offsets[i]] = (sum_faces + sum_edges +
-                                    in_attr[in_vert_offsets[i]] * (n * (n - 2.0f))) *
-                                   (1.0f / (n * n));
+              const float n = float(vert_edges.size());
+              out_attr[out_offsets[i]] = (sum_faces + sum_edges +
+                                          in_attr[in_vert_offsets[i]] * (n * (n - 2.0f))) *
+                                         (1.0f / (n * n));
+            });
       }
     });
     return;
@@ -2597,45 +2614,33 @@ void subdivide_base(const int lvl,
 
   threading::parallel_for(IndexRange(base_topo.verts_num), 1024, [&](const IndexRange range) {
     for (const int i : range) {
-      if (boundary_vert[i]) {
-        T sum(0.0f);
-        for (const int edge_idx : vert_to_edges[i]) {
-          if (boundary_edge[edge_idx]) {
-            const int2 edge = edges[edge_idx];
-            const int pos = edge[0] == i ? 0 : in_size - 1;
-            sum += in_attr[in_edge_offsets[edge_idx] + pos];
-          }
-        }
-        out_attr[out_offsets[i]] = sum * 0.125f + in_attr[in_vert_offsets[i]] * 0.75f;
-        continue;
-      }
-
-      const Span<int> vert_edges = vert_to_edges[i];
-      T sum_edges = T(0.0f);
-
-      for (const int edge_idx : vert_edges) {
+      auto get_edge_neighbor = [&](const int edge_idx) -> T {
         const int2 edge = edges[edge_idx];
-        const int pos = edge[0] == i ? 0 : in_size - 1;
-        sum_edges += in_attr[in_edge_offsets[edge_idx] + pos];
-      }
+        const int pos = (edge[0] == i) ? 0 : in_size - 1;
+        return in_attr[in_edge_offsets[edge_idx] + pos];
+      };
+      eval_vert(i, get_edge_neighbor, [&](const Span<int> vert_edges, const Span<int> v_corners) {
+        T sum_edges = T(0.0f);
+        for (const int edge_idx : vert_edges) {
+          sum_edges += get_edge_neighbor(edge_idx);
+        }
 
-      const Span<int> v_corners = vert_to_corners[i];
-      T sum_faces = T(0.0f);
+        T sum_faces = T(0.0f);
+        for (const int corner : v_corners) {
+          const int face_idx = corner >> 2;
+          const int local_idx = corner & 3;
+          BLI_assert(corner_to_face[corner] == face_idx &&
+                     corner - base_topo.faces[face_idx].start() == local_idx);
+          sum_faces += in_attr[in_face_offsets[face_idx] + corner_offsets[local_idx]];
+        }
 
-      for (const int corner : v_corners) {
-        const int face_idx = corner >> 2;
-        const int local_idx = corner & 3;
-        BLI_assert(corner_to_face[corner] == face_idx &&
-                   corner - base_topo.faces[face_idx].start() == local_idx);
-        sum_faces += in_attr[in_face_offsets[face_idx] + corner_offsets[local_idx]];
-      }
+        const float n = float(v_corners.size());
+        const float d = 4.0f * n * n;
 
-      const float n = float(v_corners.size());
-      const float d = 4.0f * n * n;
-
-      out_attr[out_offsets[i]] = (sum_faces + 6.0f * sum_edges +
-                                  (d - 7.0f * n) * in_attr[in_vert_offsets[i]]) *
-                                 (1.0f / d);
+        out_attr[out_offsets[i]] = (sum_faces + 6.0f * sum_edges +
+                                    (d - 7.0f * n) * in_attr[in_vert_offsets[i]]) *
+                                   (1.0f / d);
+      });
     }
   });
 }
