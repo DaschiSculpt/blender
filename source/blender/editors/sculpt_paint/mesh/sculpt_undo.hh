@@ -61,6 +61,7 @@ enum class Type : int8_t {
   Geometry,
   FaceSet,
   Color,
+  PositionAndColor,
 };
 
 enum class UndoMeshType : uint8_t {
@@ -267,7 +268,9 @@ struct PositionUndoStorage : NonMovable {
   std::atomic<bool> compression_started = false;
   StepData *owner_step_data = nullptr;
 
-  explicit PositionUndoStorage(StepData &step_data, const UndoMeshType type);
+  explicit PositionUndoStorage(StepData &step_data,
+                               const UndoMeshType type,
+                               Vector<std::unique_ptr<Node>> nodes);
   ~PositionUndoStorage();
 
   void ensure_compression_complete();

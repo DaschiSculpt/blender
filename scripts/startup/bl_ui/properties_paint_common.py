@@ -1203,6 +1203,11 @@ def brush_settings(layout, context, brush, popover=False):
         elif sculpt_brush_type == 'MASK':
             layout.row().prop(brush, "mask_tool", expand=True)
 
+        elif sculpt_brush_type == 'ERASE_LAYER':
+            layout.separator()
+            layout.prop(brush, "use_erase_layer_displacement")
+            layout.prop(brush, "use_erase_layer_color")
+
         # End sculpt_brush_type interface.
 
     # 3D and 2D Texture Paint Mode.

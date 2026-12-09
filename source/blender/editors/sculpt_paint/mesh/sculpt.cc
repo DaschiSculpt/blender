@@ -1843,6 +1843,24 @@ static void restore_from_undo_step(const Depsgraph &depsgraph, const Sculpt &sd,
         restore_face_set_from_undo_step(object);
       }
       break;
+    case SCULPT_BRUSH_TYPE_ERASE_LAYER: {
+      const Mesh &mesh = *id_cast<const Mesh *>(object.data);
+      if (bke::sculpt_layer::active_layer(mesh) != nullptr) {
+        if (!(brush->flag2 & BRUSH_ERASE_LAYER_NO_DISPLACEMENT) &&
+            !bke::sculpt_layer::active_layer_displacements(mesh).is_empty())
+        {
+          restore_position_from_undo_step(depsgraph, object);
+          bke::pbvh::update_normals(depsgraph, object, pbvh);
+          pbvh.update_bounds(depsgraph, object);
+        }
+        if (!(brush->flag2 & BRUSH_ERASE_LAYER_NO_COLOR) &&
+            !bke::sculpt_layer::active_layer_colors(mesh).is_empty())
+        {
+          restore_color_from_undo_step(object);
+        }
+      }
+      break;
+    }
     default:
       restore_position_from_undo_step(depsgraph, object);
       bke::pbvh::update_normals(depsgraph, object, pbvh);
@@ -3821,6 +3839,29 @@ static void push_undo_nodes(const Depsgraph &depsgraph,
   }
   else if (brush_type_is_paint(brush.sculpt_brush_type)) {
     undo::push_nodes(depsgraph, ob, node_mask, undo::Type::Color);
+  }
+  else if (brush.sculpt_brush_type == SCULPT_BRUSH_TYPE_ERASE_LAYER) {
+    const Mesh &mesh = *id_cast<const Mesh *>(ob.data);
+    const SculptLayer *active_layer = bke::sculpt_layer::active_layer(mesh);
+    const bool erase_disp = !(brush.flag2 & BRUSH_ERASE_LAYER_NO_DISPLACEMENT) &&
+                            active_layer != nullptr &&
+                            bke::sculpt_layer::effective_displacement_weight(*active_layer) !=
+                                0.0f &&
+                            !bke::sculpt_layer::active_layer_displacements(mesh).is_empty();
+    const bool erase_color = !(brush.flag2 & BRUSH_ERASE_LAYER_NO_COLOR) &&
+                             active_layer != nullptr &&
+                             bke::sculpt_layer::effective_color_weight(*active_layer) != 0.0f &&
+                             !bke::sculpt_layer::active_layer_colors(mesh).is_empty();
+    if ((erase_disp || need_coords) && erase_color) {
+      undo::push_nodes(depsgraph, ob, node_mask, undo::Type::PositionAndColor);
+      need_coords = false;
+    }
+    else if (erase_color) {
+      undo::push_nodes(depsgraph, ob, node_mask, undo::Type::Color);
+    }
+    else if (erase_disp) {
+      need_coords = true;
+    }
   }
   else {
     need_coords = true;
@@ -6194,7 +6235,10 @@ void SculptPaintStroke::update_step(wmOperator * /*op*/, const StrokeStep &strok
   if (brush.sculpt_brush_type == SCULPT_BRUSH_TYPE_MASK) {
     flush_update_step(this->vc, *this->object, UpdateType::Mask);
   }
-  else if (brush_type_is_paint(brush.sculpt_brush_type)) {
+  else if (brush_type_is_paint(brush.sculpt_brush_type) ||
+           (brush.sculpt_brush_type == SCULPT_BRUSH_TYPE_ERASE_LAYER &&
+            (brush.flag2 & BRUSH_ERASE_LAYER_NO_DISPLACEMENT)))
+  {
     flush_update_step(this->vc, *this->object, UpdateType::Color);
   }
   else {
@@ -6250,7 +6294,10 @@ void SculptPaintStroke::done(bool is_cancel, bool stroke_started)
   if (brush->sculpt_brush_type == SCULPT_BRUSH_TYPE_MASK) {
     flush_update_done(this->vc, *wm_, ob, UpdateType::Mask);
   }
-  else if (brush->sculpt_brush_type == SCULPT_BRUSH_TYPE_PAINT) {
+  else if (brush->sculpt_brush_type == SCULPT_BRUSH_TYPE_PAINT ||
+           (brush->sculpt_brush_type == SCULPT_BRUSH_TYPE_ERASE_LAYER &&
+            (brush->flag2 & BRUSH_ERASE_LAYER_NO_DISPLACEMENT)))
+  {
     flush_update_done(this->vc, *wm_, ob, UpdateType::Color);
   }
   else {
@@ -6298,6 +6345,11 @@ static wmOperatorStatus sculpt_brush_stroke_invoke(bContext *C,
   Sculpt &sd = *CTX_data_tool_settings(C)->sculpt;
   Brush &brush = *BKE_paint_brush(&sd.paint);
 
+  const bool is_erase_layer = brush.sculpt_brush_type == SCULPT_BRUSH_TYPE_ERASE_LAYER;
+  const bool erase_layer_disp = is_erase_layer &&
+                                !(brush.flag2 & BRUSH_ERASE_LAYER_NO_DISPLACEMENT);
+  const bool erase_layer_color = is_erase_layer && !(brush.flag2 & BRUSH_ERASE_LAYER_NO_COLOR);
+
   if (brush_type_is_paint(brush.sculpt_brush_type) &&
       !color_supported_check(scene, ob, op->reports))
   {
@@ -6305,19 +6357,67 @@ static wmOperatorStatus sculpt_brush_stroke_invoke(bContext *C,
     MEM_delete(stroke);
     return OPERATOR_CANCELLED;
   }
-  if (!brush_type_is_attribute_only(brush.sculpt_brush_type) && !shape_key_check(ob, op->reports))
+  if (!brush_type_is_attribute_only(brush.sculpt_brush_type) &&
+      !(is_erase_layer && !erase_layer_disp) && !shape_key_check(ob, op->reports))
   {
     stroke->cancel(C);
     MEM_delete(stroke);
     return OPERATOR_CANCELLED;
   }
-  const bool is_paint = brush_type_is_paint(brush.sculpt_brush_type);
-  if ((!brush_type_is_attribute_only(brush.sculpt_brush_type) || is_paint) &&
-      !sculpt_layer_check(ob, op->reports, is_paint))
-  {
-    stroke->cancel(C);
-    MEM_delete(stroke);
-    return OPERATOR_CANCELLED;
+  if (is_erase_layer) {
+    const Mesh &mesh = *id_cast<const Mesh *>(ob.data);
+    const SculptLayer *active_layer = bke::sculpt_layer::active_layer(mesh);
+    if (active_layer == nullptr) {
+      BKE_report(op->reports, RPT_WARNING, "No active sculpt layer to erase");
+      stroke->cancel(C);
+      MEM_delete(stroke);
+      return OPERATOR_CANCELLED;
+    }
+    if (!erase_layer_disp && !erase_layer_color) {
+      stroke->cancel(C);
+      MEM_delete(stroke);
+      return OPERATOR_CANCELLED;
+    }
+    bool layer_ok = false;
+    if (erase_layer_disp && erase_layer_color) {
+      layer_ok = sculpt_layer_check(ob, nullptr, false) || sculpt_layer_check(ob, nullptr, true);
+      if (!layer_ok) {
+        if (!active_layer->is_visible) {
+          BKE_reportf(
+              op->reports, RPT_WARNING, "The active layer \"%s\" is hidden", active_layer->name);
+        }
+        else if (active_layer->opacity == 0.0f) {
+          BKE_reportf(op->reports,
+                      RPT_WARNING,
+                      "The active layer \"%s\" has zero opacity",
+                      active_layer->name);
+        }
+        else {
+          BKE_reportf(op->reports,
+                      RPT_WARNING,
+                      "The active layer \"%s\" has no visible displacement or color to erase",
+                      active_layer->name);
+        }
+      }
+    }
+    else {
+      layer_ok = sculpt_layer_check(ob, op->reports, erase_layer_color);
+    }
+    if (!layer_ok) {
+      stroke->cancel(C);
+      MEM_delete(stroke);
+      return OPERATOR_CANCELLED;
+    }
+  }
+  else {
+    const bool is_paint = brush_type_is_paint(brush.sculpt_brush_type);
+    if ((!brush_type_is_attribute_only(brush.sculpt_brush_type) || is_paint) &&
+        !sculpt_layer_check(ob, op->reports, is_paint))
+    {
+      stroke->cancel(C);
+      MEM_delete(stroke);
+      return OPERATOR_CANCELLED;
+    }
   }
   if (ELEM(brush.sculpt_brush_type,
            SCULPT_BRUSH_TYPE_DISPLACEMENT_SMEAR,
@@ -6335,12 +6435,6 @@ static wmOperatorStatus sculpt_brush_stroke_invoke(bContext *C,
       !ed::sculpt_paint::morph::morph_exists(ob))
   {
     BKE_report(op->reports, RPT_WARNING, "No morph stored for the current level");
-    return OPERATOR_CANCELLED;
-  }
-  if (brush.sculpt_brush_type == SCULPT_BRUSH_TYPE_ERASE_LAYER &&
-      bke::sculpt_layer::active_layer(*id_cast<const Mesh *>(ob.data)) == nullptr)
-  {
-    BKE_report(op->reports, RPT_WARNING, "No active sculpt layer to erase");
     return OPERATOR_CANCELLED;
   }
 

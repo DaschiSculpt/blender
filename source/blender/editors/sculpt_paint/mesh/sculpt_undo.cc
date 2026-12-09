@@ -204,8 +204,10 @@ template void filter_decompress<int>(Span<std::byte>, Vector<std::byte> &, Vecto
 
 }  // namespace compression
 
-PositionUndoStorage::PositionUndoStorage(StepData &step_data, const UndoMeshType type)
-    : nodes_to_compress(std::move(step_data.nodes)), type(type), owner_step_data(&step_data)
+PositionUndoStorage::PositionUndoStorage(StepData &step_data,
+                                         const UndoMeshType type,
+                                         Vector<std::unique_ptr<Node>> nodes)
+    : nodes_to_compress(std::move(nodes)), type(type), owner_step_data(&step_data)
 {
   if (type == UndoMeshType::Mesh) {
     this->unique_verts_nums.reinitialize(this->nodes_to_compress.size());
@@ -1210,6 +1212,165 @@ static void refine_subdiv(Depsgraph *depsgraph,
   bke::subdiv::eval_refine_from_mesh(subdiv, id_cast<const Mesh *>(object.data), deformed_verts);
 }
 
+static bool restore_position_step(bContext *C,
+                                  Depsgraph *depsgraph,
+                                  Object &object,
+                                  StepData &step_data,
+                                  bke::pbvh::Tree &pbvh,
+                                  const UndoMeshType type,
+                                  const bool tag_update)
+{
+  SculptSession &ss = *object.runtime->sculpt_session;
+  IndexMaskMemory memory;
+  const IndexMask node_mask = bke::pbvh::all_leaf_nodes(pbvh, memory);
+
+  BKE_sculptsession_update_for_edit(depsgraph, &object, false);
+  if (!topology_matches(step_data, object)) {
+    return false;
+  }
+
+  switch (type) {
+    case UndoMeshType::Mesh: {
+      MutableSpan<bke::pbvh::MeshNode> nodes = pbvh.nodes<bke::pbvh::MeshNode>();
+      if (!restore_active_shape_key(*C, *depsgraph, step_data, object)) {
+        return false;
+      }
+      const Mesh &mesh = *id_cast<const Mesh *>(object.data);
+      Array<bool> modified_verts(mesh.verts_num, false);
+      restore_position_mesh(*depsgraph, object, *step_data.position_step_storage, modified_verts);
+
+      const IndexMask changed_nodes = IndexMask::from_predicate(
+          node_mask,
+          memory,
+          [&](const int i) { return indices_contain_true(modified_verts, nodes[i].all_verts()); },
+          exec_mode::grain_size(1));
+      pbvh.tag_positions_changed(changed_nodes);
+      break;
+    }
+    case UndoMeshType::Multires: {
+      const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
+      restore_position_multires(object, *step_data.position_step_storage, nodes);
+
+      IndexMaskMemory memory;
+      const IndexMask changed_nodes = IndexMask::from_indices(
+          step_data.position_step_storage->node_indices.as_span(), memory);
+      pbvh.tag_positions_changed(changed_nodes);
+      break;
+    }
+    case UndoMeshType::Grids: {
+      MutableSpan<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
+      SubdivCCG &subdiv_ccg = *ss.subdiv_ccg;
+      const CCGKey key = BKE_subdiv_ccg_key_top_level(subdiv_ccg);
+
+      Array<bool> modified_grids(subdiv_ccg.grids_num, false);
+      restore_position_grids(
+          subdiv_ccg.positions, key, *step_data.position_step_storage, modified_grids);
+
+      const IndexMask changed_nodes = IndexMask::from_predicate(
+          node_mask,
+          memory,
+          [&](const int i) { return indices_contain_true(modified_grids, nodes[i].grids()); },
+          exec_mode::grain_size(1));
+      pbvh.tag_positions_changed(changed_nodes);
+      multires_mark_as_modified(depsgraph, &object, MULTIRES_COORDS_MODIFIED);
+      break;
+    }
+  }
+
+  if (tag_update) {
+    Mesh &mesh = *id_cast<Mesh *>(object.data);
+    mesh.tag_positions_changed();
+    BKE_sculptsession_free_deformMats(&ss);
+  }
+  else {
+    Mesh &mesh = *id_cast<Mesh *>(object.data);
+    /* The BVH normals recalculation that will happen later (caused by
+     * `pbvh.tag_positions_changed`) won't recalculate the face corner normals.
+     * We need to manually clear that cache. */
+    mesh.runtime->corner_normals_cache.tag_dirty();
+  }
+  pbvh.update_bounds(*depsgraph, object);
+  bke::pbvh::store_bounds_orig(pbvh);
+  return true;
+}
+
+static void restore_color_step(Depsgraph *depsgraph,
+                               Object &object,
+                               StepData &step_data,
+                               bke::pbvh::Tree &pbvh,
+                               const UndoMeshType type)
+{
+  IndexMaskMemory memory;
+  const IndexMask node_mask = bke::pbvh::all_leaf_nodes(pbvh, memory);
+
+  BKE_sculptsession_update_for_edit(depsgraph, &object, false);
+  if (!topology_matches(step_data, object)) {
+    return;
+  }
+
+  switch (type) {
+    case UndoMeshType::Mesh: {
+      const Span<bke::pbvh::MeshNode> nodes = pbvh.nodes<bke::pbvh::MeshNode>();
+
+      const Mesh &mesh = *id_cast<const Mesh *>(object.data);
+      Array<bool> modified_verts(mesh.verts_num, false);
+      restore_color_mesh(object, step_data, modified_verts);
+      const IndexMask changed_nodes = IndexMask::from_predicate(
+          node_mask,
+          memory,
+          [&](const int i) { return indices_contain_true(modified_verts, nodes[i].all_verts()); },
+          exec_mode::grain_size(1));
+      pbvh.tag_attribute_changed(changed_nodes, mesh.active_color_attribute);
+      if (bke::sculpt_layer::active_layer(mesh) != nullptr) {
+        pbvh.clear_layer_non_zero_nodes_cache();
+      }
+      break;
+    }
+    case UndoMeshType::Multires: {
+      const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
+      Mesh &mesh = *id_cast<Mesh *>(object.data);
+      Multiresolution &multires = *mesh.multires;
+      const int grid_size = multires.grid_size();
+
+      const bool has_active_layer = bke::sculpt_layer::active_layer(mesh) != nullptr;
+      const MutableSpan<float4> colors = has_active_layer ?
+                                             bke::sculpt_layer::active_layer_colors_for_write(
+                                                 mesh) :
+                                             multires.ensure_colors(mesh);
+
+      Array<int> changed_indices(step_data.nodes.size());
+      for (const int i : step_data.nodes.index_range()) {
+        Node &unode = *step_data.nodes[i];
+        BLI_assert(unode.index < nodes.size());
+        changed_indices[i] = unode.index;
+
+        const IndexRange range = nodes[unode.index].range(grid_size);
+        const MutableSpan<float4> data = colors.slice(range);
+        const MutableSpan<float4> undo_colors = unode.col.as_mutable_span();
+
+        BLI_assert(data.size() == undo_colors.size());
+        for (const int j : data.index_range()) {
+          std::swap(data[j], undo_colors[j]);
+        }
+      }
+
+      IndexMaskMemory memory;
+      const IndexMask changed_nodes = IndexMask::from_indices(changed_indices.as_span(), memory);
+
+      if (has_active_layer) {
+        multires.runtime->tag_curr_attr(bke::sculpt_layer::active_layer_color_attr_name(mesh));
+        pbvh.clear_layer_non_zero_nodes_cache();
+      }
+      pbvh.tag_attribute_changed(changed_nodes, mesh.active_color_attribute);
+      break;
+    }
+    case UndoMeshType::Grids: {
+      BLI_assert_unreachable();
+      break;
+    }
+  }
+}
+
 static void restore_list(bContext *C, Depsgraph *depsgraph, StepData &step_data)
 {
   PRF_scope(ProfileCategory::Editor);
@@ -1265,79 +1426,9 @@ static void restore_list(bContext *C, Depsgraph *depsgraph, StepData &step_data)
       break;
     }
     case Type::Position: {
-      IndexMaskMemory memory;
-      const IndexMask node_mask = bke::pbvh::all_leaf_nodes(pbvh, memory);
-
-      BKE_sculptsession_update_for_edit(depsgraph, &object, false);
-      if (!topology_matches(step_data, object)) {
+      if (!restore_position_step(C, depsgraph, object, step_data, pbvh, type, tag_update)) {
         return;
       }
-
-      switch (type) {
-        case UndoMeshType::Mesh: {
-          MutableSpan<bke::pbvh::MeshNode> nodes = pbvh.nodes<bke::pbvh::MeshNode>();
-          if (!restore_active_shape_key(*C, *depsgraph, step_data, object)) {
-            return;
-          }
-          const Mesh &mesh = *id_cast<const Mesh *>(object.data);
-          Array<bool> modified_verts(mesh.verts_num, false);
-          restore_position_mesh(
-              *depsgraph, object, *step_data.position_step_storage, modified_verts);
-
-          const IndexMask changed_nodes = IndexMask::from_predicate(
-              node_mask,
-              memory,
-              [&](const int i) {
-                return indices_contain_true(modified_verts, nodes[i].all_verts());
-              },
-              exec_mode::grain_size(1));
-          pbvh.tag_positions_changed(changed_nodes);
-          break;
-        }
-        case UndoMeshType::Multires: {
-          const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
-          restore_position_multires(object, *step_data.position_step_storage, nodes);
-
-          IndexMaskMemory memory;
-          const IndexMask changed_nodes = IndexMask::from_indices(
-              step_data.position_step_storage->node_indices.as_span(), memory);
-          pbvh.tag_positions_changed(changed_nodes);
-          break;
-        }
-        case UndoMeshType::Grids: {
-          MutableSpan<bke::pbvh::GridsNode> nodes = pbvh.nodes<bke::pbvh::GridsNode>();
-          SubdivCCG &subdiv_ccg = *ss.subdiv_ccg;
-          const CCGKey key = BKE_subdiv_ccg_key_top_level(subdiv_ccg);
-
-          Array<bool> modified_grids(subdiv_ccg.grids_num, false);
-          restore_position_grids(
-              subdiv_ccg.positions, key, *step_data.position_step_storage, modified_grids);
-
-          const IndexMask changed_nodes = IndexMask::from_predicate(
-              node_mask,
-              memory,
-              [&](const int i) { return indices_contain_true(modified_grids, nodes[i].grids()); },
-              exec_mode::grain_size(1));
-          pbvh.tag_positions_changed(changed_nodes);
-          multires_mark_as_modified(depsgraph, &object, MULTIRES_COORDS_MODIFIED);
-          break;
-        }
-      }
-
-      if (tag_update) {
-        Mesh &mesh = *id_cast<Mesh *>(object.data);
-        mesh.tag_positions_changed();
-        BKE_sculptsession_free_deformMats(&ss);
-      }
-      else {
-        Mesh &mesh = *id_cast<Mesh *>(object.data);
-        /* The BVH normals recalculation that will happen later (caused by
-         * `pbvh.tag_positions_changed`) won't recalculate the face corner normals.
-         * We need to manually clear that cache. */
-        mesh.runtime->corner_normals_cache.tag_dirty();
-      }
-      pbvh.update_bounds(*depsgraph, object);
-      bke::pbvh::store_bounds_orig(pbvh);
       break;
     }
     case Type::HideVert: {
@@ -1619,78 +1710,14 @@ static void restore_list(bContext *C, Depsgraph *depsgraph, StepData &step_data)
       break;
     }
     case Type::Color: {
-      IndexMaskMemory memory;
-      const IndexMask node_mask = bke::pbvh::all_leaf_nodes(pbvh, memory);
-
-      BKE_sculptsession_update_for_edit(depsgraph, &object, false);
-      if (!topology_matches(step_data, object)) {
+      restore_color_step(depsgraph, object, step_data, pbvh, type);
+      break;
+    }
+    case Type::PositionAndColor: {
+      if (!restore_position_step(C, depsgraph, object, step_data, pbvh, type, tag_update)) {
         return;
       }
-
-      switch (type) {
-        case UndoMeshType::Mesh: {
-          const Span<bke::pbvh::MeshNode> nodes = pbvh.nodes<bke::pbvh::MeshNode>();
-
-          const Mesh &mesh = *id_cast<const Mesh *>(object.data);
-          Array<bool> modified_verts(mesh.verts_num, false);
-          restore_color_mesh(object, step_data, modified_verts);
-          const IndexMask changed_nodes = IndexMask::from_predicate(
-              node_mask,
-              memory,
-              [&](const int i) {
-                return indices_contain_true(modified_verts, nodes[i].all_verts());
-              },
-              exec_mode::grain_size(1));
-          pbvh.tag_attribute_changed(changed_nodes, mesh.active_color_attribute);
-          if (bke::sculpt_layer::active_layer(mesh) != nullptr) {
-            pbvh.clear_layer_non_zero_nodes_cache();
-          }
-          break;
-        }
-        case UndoMeshType::Multires: {
-          const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
-          Mesh &mesh = *id_cast<Mesh *>(object.data);
-          Multiresolution &multires = *mesh.multires;
-          const int grid_size = multires.grid_size();
-
-          const bool has_active_layer = bke::sculpt_layer::active_layer(mesh) != nullptr;
-          const MutableSpan<float4> colors = has_active_layer ?
-                                                 bke::sculpt_layer::active_layer_colors_for_write(
-                                                     mesh) :
-                                                 multires.ensure_colors(mesh);
-
-          Array<int> changed_indices(step_data.nodes.size());
-          for (const int i : step_data.nodes.index_range()) {
-            Node &unode = *step_data.nodes[i];
-            BLI_assert(unode.index < nodes.size());
-            changed_indices[i] = unode.index;
-
-            const IndexRange range = nodes[unode.index].range(grid_size);
-            const MutableSpan<float4> data = colors.slice(range);
-            const MutableSpan<float4> undo_colors = unode.col.as_mutable_span();
-
-            BLI_assert(data.size() == undo_colors.size());
-            for (const int j : data.index_range()) {
-              std::swap(data[j], undo_colors[j]);
-            }
-          }
-
-          IndexMaskMemory memory;
-          const IndexMask changed_nodes = IndexMask::from_indices(changed_indices.as_span(),
-                                                                  memory);
-
-          if (has_active_layer) {
-            multires.runtime->tag_curr_attr(bke::sculpt_layer::active_layer_color_attr_name(mesh));
-            pbvh.clear_layer_non_zero_nodes_cache();
-          }
-          pbvh.tag_attribute_changed(changed_nodes, mesh.active_color_attribute);
-          break;
-        }
-        case UndoMeshType::Grids: {
-          BLI_assert_unreachable();
-          break;
-        }
-      }
+      restore_color_step(depsgraph, object, step_data, pbvh, type);
       break;
     }
     case Type::Geometry: {
@@ -1739,7 +1766,10 @@ static const Node *get_node(const bke::pbvh::Node *node, const Type type)
   if (!step_data) {
     return nullptr;
   }
-  if (step_data->type != type) {
+  const bool type_matches = (step_data->type == type) ||
+                            (step_data->type == Type::PositionAndColor &&
+                             ELEM(type, Type::Position, Type::Color));
+  if (!type_matches) {
     return nullptr;
   }
   /* This access does not need to be locked because this function is not expected to be called
@@ -2203,6 +2233,19 @@ static void fill_node_data_mesh(const Depsgraph &depsgraph,
       store_color(mesh, node, unode);
       break;
     }
+    case Type::PositionAndColor: {
+      unode.position.reinitialize(verts_num);
+      unode.normal.reinitialize(verts_num);
+      if (ss.deform_modifiers_active) {
+        unode.orig_position.reinitialize(verts_num);
+      }
+      if (bke::sculpt_layer::active_layer(mesh)) {
+        unode.orig_eval_position.reinitialize(verts_num);
+      }
+      store_positions_mesh(depsgraph, object, unode);
+      store_color(mesh, node, unode);
+      break;
+    }
     case Type::DyntopoBegin:
     case Type::DyntopoEnd:
       /* Dyntopo should be handled elsewhere. */
@@ -2261,6 +2304,16 @@ static void fill_node_data_multires(const Object &object,
       break;
     }
     case Type::Color: {
+      store_color_multires(base_mesh, multires, node, unode);
+      break;
+    }
+    case Type::PositionAndColor: {
+      unode.position.reinitialize(verts_num);
+      unode.normal.reinitialize(verts_num);
+      if (bke::sculpt_layer::active_layer(base_mesh)) {
+        unode.orig_eval_position.reinitialize(verts_num);
+      }
+      store_positions_multires(base_mesh, pbvh.offsets.verts, pbvh.offsets.edges, node, unode);
       store_color_multires(base_mesh, multires, node, unode);
       break;
     }
@@ -2323,7 +2376,8 @@ static void fill_node_data_grids(const Object &object,
       store_mask_grids(subdiv_ccg, unode);
       break;
     }
-    case Type::Color: {
+    case Type::Color:
+    case Type::PositionAndColor: {
       BLI_assert_unreachable();
       break;
     }
@@ -2432,6 +2486,7 @@ BLI_NOINLINE static void bmesh_push(const Object &object,
       case Type::Geometry:
       case Type::FaceSet:
       case Type::Color:
+      case Type::PositionAndColor:
         break;
     }
   }
@@ -2749,7 +2804,34 @@ void push_end_ex(Object &ob, const bool use_nested_undo)
 
   if (step_data->type == Type::Position) {
     step_data->position_step_storage = std::make_unique<PositionUndoStorage>(
-        *step_data, get_undo_type(*step_data, ob));
+        *step_data, get_undo_type(*step_data, ob), std::move(step_data->nodes));
+  }
+  else if (step_data->type == Type::PositionAndColor) {
+    Vector<std::unique_ptr<Node>> position_nodes;
+    position_nodes.reserve(step_data->nodes.size());
+    for (std::unique_ptr<Node> &unode : step_data->nodes) {
+      auto pos_node = std::make_unique<Node>();
+      pos_node->position = std::move(unode->position);
+      pos_node->orig_position = std::move(unode->orig_position);
+      pos_node->orig_eval_position = std::move(unode->orig_eval_position);
+      pos_node->vert_indices = unode->vert_indices;
+      pos_node->unique_verts_num = unode->unique_verts_num;
+      pos_node->index = unode->index;
+      position_nodes.append(std::move(pos_node));
+    }
+    step_data->undo_size = threading::parallel_reduce(
+        step_data->nodes.index_range(),
+        16,
+        0,
+        [&](const IndexRange range, size_t size) {
+          for (const int i : range) {
+            size += node_size_in_bytes(*step_data->nodes[i]);
+          }
+          return size;
+        },
+        std::plus<size_t>());
+    step_data->position_step_storage = std::make_unique<PositionUndoStorage>(
+        *step_data, get_undo_type(*step_data, ob), std::move(position_nodes));
   }
   else {
     step_data->undo_size = threading::parallel_reduce(
