@@ -56,10 +56,12 @@ ENUM_OPERATORS(eMFace_EdgeCode)
 struct SculptLayer {
   char name[64];
   float opacity;
+  float displacement_weight;
+  float color_weight;
   char is_visible;
-  char _pad[3];
-  float slider_min;
-  float slider_max;
+  char is_displacement_visible;
+  char is_color_visible;
+  char color_blend_mode;
 };
 
 /**

@@ -57,7 +57,7 @@ ActiveElementIndices get_active_element_indices(ViewContext &vc, const float2 &m
  */
 bool shape_key_check(const Object &ob, ReportList *reports);
 
-bool sculpt_layer_check(const Object &ob, ReportList *reports);
+bool sculpt_layer_check(const Object &ob, ReportList *reports, bool is_color = false);
 
 void operatortypes_sculpt();
 

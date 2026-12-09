@@ -37,10 +37,13 @@
 #include "BKE_material.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_sample.hh"
+#include "BKE_multires.hh"
+#include "BKE_multiresolution.hh"
 #include "BKE_object.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_types.hh"
 #include "BKE_report.hh"
+#include "BKE_sculpt_layer.hh"
 
 #include "DEG_depsgraph_query.hh"
 
@@ -258,32 +261,68 @@ static std::optional<float3> sample_mesh_attribute_color(ViewContext &vc,
                                                          int2 mval)
 {
   const Mesh &mesh = *id_cast<const Mesh *>(object.data);
-  const OffsetIndices<int> faces = mesh.faces();
-  const Span<int> corner_verts = mesh.corner_verts();
-  const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
-  const bke::GAttributeReader color_attribute = color::active_color_attribute(mesh);
-
   std::optional<ActiveElementInfo> active_element = active_element_info_get(vc, float2(mval));
 
-  if (!color_attribute || !active_element || !std::holds_alternative<int>(active_element->vert)) {
+  if (!active_element || !std::holds_alternative<int>(active_element->vert)) {
     return std::nullopt;
   }
 
-  const GVArraySpan colors = *color_attribute;
   const int vert = std::get<int>(active_element->vert);
   const int face = active_element->active_face_idx;
+  const Vector<bke::sculpt_layer::ColorLayerEvalInput> layers =
+      bke::sculpt_layer::gather_visible_color_layers(mesh);
+  const bool has_layers = !layers.is_empty();
 
-  if ((color_attribute.domain == bke::AttrDomain::Corner) && (face != -1)) {
-    const int corner = bke::mesh::face_find_corner_from_vert(faces[face], corner_verts, vert);
-    float4 sampled_color = color::color_corner_get(colors, corner);
-    return sampled_color.xyz();
+  float4 base_color(1.0f);
+  if (mesh.multires != nullptr && mesh.multires->curr_level > 0) {
+    if (!mesh.multires->colors().is_empty()) {
+      base_color = mesh.multires->colors()[vert];
+    }
+    else if (const std::optional<float4> single = bke::sculpt_layer::base_color_single(mesh)) {
+      base_color = *single;
+    }
+    else if (!has_layers) {
+      return std::nullopt;
+    }
   }
-  else if (color_attribute.domain == bke::AttrDomain::Point) {
-    return color::color_vert_get(
-               faces, corner_verts, vert_to_face_map, colors, color_attribute.domain, vert)
-        .xyz();
+  else {
+    const bke::GAttributeReader color_attribute = mesh.attributes().lookup(
+        mesh.active_color_attribute);
+    const bool valid_base = color_attribute &&
+                            bke::mesh::is_color_attribute(
+                                {color_attribute.domain,
+                                 bke::cpp_type_to_attribute_type(color_attribute.varray.type())});
+    if (!valid_base) {
+      if (!has_layers) {
+        return std::nullopt;
+      }
+    }
+    else if (color_attribute.varray.is_single()) {
+      base_color = bke::sculpt_layer::base_color_single(mesh).value_or(float4(1.0f));
+    }
+    else {
+      const OffsetIndices<int> faces = mesh.faces();
+      const Span<int> corner_verts = mesh.corner_verts();
+      const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
+      const GVArraySpan colors = *color_attribute;
+      if ((color_attribute.domain == bke::AttrDomain::Corner) && (face != -1)) {
+        const int corner = bke::mesh::face_find_corner_from_vert(faces[face], corner_verts, vert);
+        base_color = color::color_corner_get(colors, corner);
+      }
+      else if (color_attribute.domain == bke::AttrDomain::Point) {
+        base_color = color::color_vert_get(
+            faces, corner_verts, vert_to_face_map, colors, color_attribute.domain, vert);
+      }
+      else {
+        return std::nullopt;
+      }
+    }
   }
-  return std::nullopt;
+
+  if (has_layers) {
+    base_color = bke::sculpt_layer::composite_color_at_vert(base_color, vert, layers);
+  }
+  return base_color.xyz();
 }
 
 static void apply_sampled_color(Main &bMain,

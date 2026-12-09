@@ -152,10 +152,13 @@ void do_erase_layer_brush(const Depsgraph &depsgraph,
   Mesh &mesh = *id_cast<Mesh *>(object.data);
 
   const SculptLayer *active_layer = bke::sculpt_layer::active_layer(mesh);
-  if (active_layer == nullptr || !active_layer->is_visible || active_layer->opacity == 0.0f) {
+  if (active_layer == nullptr) {
     return;
   }
-  const float layer_opacity = active_layer->opacity;
+  const float layer_weight = bke::sculpt_layer::effective_displacement_weight(*active_layer);
+  if (layer_weight == 0.0f) {
+    return;
+  }
   const Span<float3> layer_displacements = bke::sculpt_layer::active_layer_displacements(mesh);
   const float4x4 mat = cube_tip_init(object, brush);
 
@@ -175,7 +178,7 @@ void do_erase_layer_brush(const Depsgraph &depsgraph,
                        attribute_data,
                        vert_normals,
                        layer_displacements,
-                       layer_opacity,
+                       layer_weight,
                        nodes[i],
                        object,
                        position_data);
@@ -200,7 +203,7 @@ void do_erase_layer_brush(const Depsgraph &depsgraph,
                           brush,
                           mat,
                           layer_displacements,
-                          layer_opacity,
+                          layer_weight,
                           nodes[i],
                           deform_data);
             bke::pbvh::update_node_bounds_multires(

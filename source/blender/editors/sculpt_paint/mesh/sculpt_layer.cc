@@ -69,19 +69,21 @@ bool sync_after_layer_change(Object &object,
                              const bool positions_changed)
 {
   Mesh &mesh = *id_cast<Mesh *>(object.data);
-  if (mesh.multires != nullptr && mesh.multires->curr_level > 0) {
+  if (mesh.multires != nullptr) {
     if (mesh.multires->runtime != nullptr) {
       mesh.multires->runtime->layers_active = mesh.sculpt_layers_len > 0;
-      if (mesh.multires->runtime->layers_active) {
-        if (positions_changed || mesh.multires->runtime->eval_positions().is_empty()) {
-          mesh.multires->runtime->calc_eval_positions(mesh, mesh.multires->base_positions());
-        }
-      }
-      else {
+      if (!mesh.multires->runtime->layers_active) {
         mesh.multires->runtime->eval_positions_.clear_and_shrink();
       }
+      else if (mesh.multires->curr_level > 0 &&
+               (positions_changed || mesh.multires->runtime->eval_positions().is_empty()))
+      {
+        mesh.multires->runtime->calc_eval_positions(mesh, mesh.multires->base_positions());
+      }
     }
-    return false;
+    if (mesh.multires->curr_level > 0) {
+      return false;
+    }
   }
 
   if (!positions_changed) {
@@ -100,10 +102,66 @@ bool sync_after_layer_change(Object &object,
     if (!ss->deform_modifiers_active && ss->shapekey_active == nullptr) {
       ss->vert_normals_deform = {};
       ss->face_normals_deform = {};
-      return false;
     }
   }
-  return ss == nullptr || ss->shapekey_active != nullptr || ss->deform_modifiers_active;
+  if (ss != nullptr && ss->bm == nullptr && !ss->deform_modifiers_active &&
+      ss->shapekey_active == nullptr)
+  {
+    if (ID_REAL_USERS(&mesh.id) > 1) {
+      return true;
+    }
+    if (bke::pbvh::Tree *pbvh = bke::object::pbvh_get(object);
+        pbvh != nullptr && pbvh->type() == bke::pbvh::Type::Mesh)
+    {
+      const Span<float3> base_positions = mesh.vert_positions();
+      const Span<float3> eval_positions = bke::pbvh::vert_positions_eval(depsgraph, object);
+      if (eval_positions.size() == base_positions.size()) {
+        if (eval_positions.data() != base_positions.data()) {
+          bke::pbvh::vert_positions_eval_for_write(depsgraph, object).copy_from(base_positions);
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+void tag_colors_changed(Object &object)
+{
+  Mesh &mesh = *id_cast<Mesh *>(object.data);
+  if (mesh.active_color_attribute == nullptr) {
+    return;
+  }
+  if (mesh.multires != nullptr && mesh.multires->runtime != nullptr &&
+      mesh.multires->runtime->coarse_view)
+  {
+    mesh.multires->runtime->coarse_view->colors_dirty = true;
+  }
+  if (bke::pbvh::Tree *pbvh = bke::object::pbvh_get(object)) {
+    IndexMaskMemory memory;
+    pbvh->tag_attribute_changed(bke::pbvh::all_leaf_nodes(*pbvh, memory),
+                                mesh.active_color_attribute);
+  }
+}
+
+static void push_layer_colors_deleted(const Mesh &mesh,
+                                      const StringRef layer_name,
+                                      const bool include_top)
+{
+  const std::string color_attr = bke::sculpt_layer::color_attr_name_from_layer_name(layer_name);
+  const Span<float4> curr_colors = bke::sculpt_layer::layer_colors(mesh, layer_name);
+  if (!curr_colors.is_empty()) {
+    storage_undo::push_attribute_deleted(
+        storage_undo::StorageTarget::Curr, color_attr, bke::AttrType::ColorFloat, curr_colors);
+  }
+  if (include_top && mesh.multires != nullptr) {
+    const Span<float4> top_colors = bke::sculpt_layer::layer_top_colors(mesh, layer_name);
+    if (!top_colors.is_empty()) {
+      storage_undo::push_attribute_deleted(
+          storage_undo::StorageTarget::Top, color_attr, bke::AttrType::ColorFloat, top_colors);
+    }
+  }
 }
 
 static void finish(bContext *C,
@@ -113,6 +171,9 @@ static void finish(bContext *C,
                    const bool need_geometry,
                    const bool positions_changed = true)
 {
+  if (in_sculpt) {
+    tag_colors_changed(ob);
+  }
   if (bke::pbvh::Tree *pbvh = bke::object::pbvh_get(ob)) {
     pbvh->clear_layer_non_zero_nodes_cache();
     if (positions_changed && !need_geometry) {
@@ -207,6 +268,10 @@ static wmOperatorStatus layer_remove_exec(bContext *C, wmOperator *op)
             storage_undo::StorageTarget::Top, attr_name, bke::AttrType::Float3, top_disp);
       }
     }
+    push_layer_colors_deleted(mesh,
+                              layer_name,
+                              mesh.multires != nullptr &&
+                                  mesh.multires->curr_level != mesh.multires->top_level);
   }
 
   bke::sculpt_layer::remove_active_layer(mesh);
@@ -265,6 +330,10 @@ static wmOperatorStatus layer_move_exec(bContext *C, wmOperator *op)
 
   std::swap(mesh->sculpt_layers[index], mesh->sculpt_layers[new_index]);
   mesh->active_layer_index = new_index;
+
+  if (in_sculpt && bke::sculpt_layer::mesh_has_color_layers(*mesh)) {
+    tag_colors_changed(*ob);
+  }
 
   if (in_sculpt) {
     storage_undo::push_end(*ob);
@@ -369,6 +438,11 @@ static wmOperatorStatus layer_merge_to_base_exec(bContext *C, wmOperator *op)
             storage_undo::StorageTarget::Top, src_attr, bke::AttrType::Float3, top_disp);
       }
     }
+    push_layer_colors_deleted(mesh,
+                              src_name,
+                              mesh.multires != nullptr &&
+                                  mesh.multires->curr_level < mesh.multires->top_level);
+    storage_undo::push_base_color_backup(mesh);
   }
 
   bke::sculpt_layer::merge_active_layer_to_base(mesh);
@@ -420,8 +494,14 @@ static wmOperatorStatus layer_merge_down_exec(bContext *C, wmOperator *op)
 
   const std::string dst_name = mesh.sculpt_layers[index - 1].name;
   const std::string dst_attr_name = bke::sculpt_layer::attr_name_from_layer_name(dst_name);
+  const std::string dst_color_attr_name = bke::sculpt_layer::color_attr_name_from_layer_name(
+      dst_name);
   Array<float3> dst_curr_pre;
   Array<float3> dst_top_pre;
+  Array<float4> dst_curr_colors_pre;
+  Array<float4> dst_top_colors_pre;
+  bool dst_had_curr_colors = false;
+  bool dst_had_top_colors = false;
 
   if (in_sculpt) {
     storage_undo::push_begin(ob, op, storage_undo::StorageUndoOpType::MergeLayer);
@@ -439,6 +519,11 @@ static wmOperatorStatus layer_merge_down_exec(bContext *C, wmOperator *op)
     dst_curr_pre.reinitialize(dst_disp.size());
     dst_curr_pre.as_mutable_span().copy_from(dst_disp);
 
+    push_layer_colors_deleted(mesh, src_name, merge_top);
+    const Span<float4> dst_curr_colors = bke::sculpt_layer::layer_colors(mesh, dst_name);
+    dst_had_curr_colors = !dst_curr_colors.is_empty();
+    dst_curr_colors_pre = Array<float4>(dst_curr_colors);
+
     if (merge_top) {
       const Span<float3> top_src_disp = bke::sculpt_layer::layer_top_displacements(mesh, src_name);
       if (!top_src_disp.is_empty()) {
@@ -450,6 +535,10 @@ static wmOperatorStatus layer_merge_down_exec(bContext *C, wmOperator *op)
           mesh, dst_name);
       dst_top_pre.reinitialize(top_dst_disp.size());
       dst_top_pre.as_mutable_span().copy_from(top_dst_disp);
+
+      const Span<float4> dst_top_colors = bke::sculpt_layer::layer_top_colors(mesh, dst_name);
+      dst_had_top_colors = !dst_top_colors.is_empty();
+      dst_top_colors_pre = Array<float4>(dst_top_colors);
     }
   }
 
@@ -457,12 +546,29 @@ static wmOperatorStatus layer_merge_down_exec(bContext *C, wmOperator *op)
 
   bool need_geometry = true;
   if (in_sculpt) {
+    auto push_merged_colors = [&](const storage_undo::StorageTarget target,
+                                  const bool had_colors,
+                                  const Span<float4> pre_colors,
+                                  const Span<float4> post_colors) {
+      if (had_colors) {
+        storage_undo::push_attribute_modified(
+            target, dst_color_attr_name, bke::AttrType::ColorFloat, pre_colors, post_colors);
+      }
+      else if (!post_colors.is_empty()) {
+        storage_undo::push_attribute_added(target, dst_color_attr_name, bke::AttrType::ColorFloat);
+      }
+    };
+
     const Span<float3> dst_disp = bke::sculpt_layer::layer_displacements(mesh, dst_name);
     storage_undo::push_attribute_modified(storage_undo::StorageTarget::Curr,
                                           dst_attr_name,
                                           bke::AttrType::Float3,
                                           dst_curr_pre.as_span(),
                                           dst_disp);
+    push_merged_colors(storage_undo::StorageTarget::Curr,
+                       dst_had_curr_colors,
+                       dst_curr_colors_pre.as_span(),
+                       bke::sculpt_layer::layer_colors(mesh, dst_name));
     if (merge_top) {
       const Span<float3> top_dst_disp = bke::sculpt_layer::layer_top_displacements(mesh, dst_name);
       storage_undo::push_attribute_modified(storage_undo::StorageTarget::Top,
@@ -470,6 +576,10 @@ static wmOperatorStatus layer_merge_down_exec(bContext *C, wmOperator *op)
                                             bke::AttrType::Float3,
                                             dst_top_pre.as_span(),
                                             top_dst_disp);
+      push_merged_colors(storage_undo::StorageTarget::Top,
+                         dst_had_top_colors,
+                         dst_top_colors_pre.as_span(),
+                         bke::sculpt_layer::layer_top_colors(mesh, dst_name));
     }
     need_geometry = sync_after_layer_change(ob, depsgraph, true);
     storage_undo::push_end(ob);

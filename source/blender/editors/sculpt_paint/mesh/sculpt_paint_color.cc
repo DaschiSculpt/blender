@@ -27,6 +27,7 @@
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
 #include "BKE_paint_types.hh"
+#include "BKE_sculpt_layer.hh"
 
 #include "IMB_colormanagement.hh"
 
@@ -224,7 +225,10 @@ void gather_colors_vert(const OffsetIndices<int> faces,
 bke::GAttributeReader active_color_attribute(const Mesh &mesh)
 {
   const bke::AttributeAccessor attributes = mesh.attributes();
-  const StringRef name = mesh.active_color_attribute;
+  const SculptLayer *layer = bke::sculpt_layer::active_layer(mesh);
+  const std::string name = layer ?
+                               bke::sculpt_layer::color_attr_name_from_layer_name(layer->name) :
+                               std::string(StringRef(mesh.active_color_attribute));
   const bke::GAttributeReader colors = attributes.lookup(name);
   if (!colors) {
     return {};
@@ -238,8 +242,16 @@ bke::GAttributeReader active_color_attribute(const Mesh &mesh)
 
 bke::GSpanAttributeWriter active_color_attribute_for_write(Mesh &mesh)
 {
+  const SculptLayer *layer = bke::sculpt_layer::active_layer(mesh);
+  std::string name;
+  if (layer != nullptr) {
+    name = bke::sculpt_layer::color_attr_name_from_layer_name(layer->name);
+    bke::sculpt_layer::layer_colors_for_write(mesh, layer->name);
+  }
+  else {
+    name = StringRef(mesh.active_color_attribute);
+  }
   bke::MutableAttributeAccessor attributes = mesh.attributes_for_write();
-  const StringRef name = mesh.active_color_attribute;
   bke::GSpanAttributeWriter colors = attributes.lookup_for_write_span(name);
   if (!colors) {
     return {};
@@ -364,7 +376,8 @@ static void do_color_smooth_task_multires(const Depsgraph &depsgraph,
                                           const Brush &brush,
                                           const float4x4 &mat,
                                           const bke::pbvh::MultiresNode &node,
-                                          ColorPaintLocalData &tls)
+                                          ColorPaintLocalData &tls,
+                                          const MutableSpan<float4> all_colors)
 {
   const SculptSession &ss = *object.runtime->sculpt_session;
   const bke::pbvh::Tree &pbvh = *ss.pbvh;
@@ -406,8 +419,8 @@ static void do_color_smooth_task_multires(const Depsgraph &depsgraph,
   }
   scale_factors(factors, cache.bstrength);
 
-  const Span<float4> colors = multires.colors();
-  const MutableSpan<float4> node_colors = multires.colors_for_write().slice(node_range);
+  const Span<float4> colors = all_colors;
+  const MutableSpan<float4> node_colors = all_colors.slice(node_range);
   tls.new_colors.resize(node_colors.size());
   const MutableSpan<float4> new_colors = tls.new_colors;
 
@@ -431,6 +444,7 @@ static void do_paint_brush_task_mesh(const Depsgraph &depsgraph,
                                      const Brush &brush,
                                      const float4x4 &mat,
                                      const float4 wet_mix_sampled_color,
+                                     const float wet_mix,
                                      const bke::pbvh::MeshNode &node,
                                      ColorPaintLocalData &tls,
                                      const MutableSpan<float4> mix_colors,
@@ -567,8 +581,7 @@ static void do_paint_brush_task_mesh(const Depsgraph &depsgraph,
       continue;
     }
 
-    float4 daub_color = math::interpolate(
-        brush_color, wet_mix_sampled_color, ss.cache->paint_brush.wet_mix);
+    float4 daub_color = math::interpolate(brush_color, wet_mix_sampled_color, wet_mix);
 
     /* Color buffer holds the total accumulated color for the vertex, incremented by the rate. */
     daub_color = daub_color * flow_factors[i] * ss.cache->paint_brush.flow;
@@ -616,9 +629,11 @@ static void do_paint_brush_task_multires(const Depsgraph &depsgraph,
                                          const Brush &brush,
                                          const float4x4 &mat,
                                          const float4 wet_mix_sampled_color,
+                                         const float wet_mix,
                                          const bke::pbvh::MultiresNode &node,
                                          ColorPaintLocalData &tls,
-                                         const MutableSpan<float4> mix_colors)
+                                         const MutableSpan<float4> mix_colors,
+                                         const MutableSpan<float4> all_colors)
 {
   const SculptSession &ss = *object.runtime->sculpt_session;
   const StrokeCache &cache = *ss.cache;
@@ -730,15 +745,14 @@ static void do_paint_brush_task_multires(const Depsgraph &depsgraph,
     }
   }
 
-  const MutableSpan<float4> colors = multires.colors_for_write().slice(node_range);
+  const MutableSpan<float4> colors = all_colors.slice(node_range);
 
   for (const int i : positions.index_range()) {
     if (flow_factors[i] == 0.0f) {
       continue;
     }
 
-    float4 daub_color = math::interpolate(
-        brush_color, wet_mix_sampled_color, ss.cache->paint_brush.wet_mix);
+    float4 daub_color = math::interpolate(brush_color, wet_mix_sampled_color, wet_mix);
 
     /* Color buffer holds the total accumulated color for the vertex, incremented by the rate. */
     daub_color = daub_color * flow_factors[i] * ss.cache->paint_brush.flow;
@@ -765,9 +779,70 @@ static void do_paint_brush_task_multires(const Depsgraph &depsgraph,
 }
 
 struct SampleWetPaintData {
-  int tot_samples;
-  float4 color;
+  int tot_samples = 0;
+  float tot_weight = 0.0f;
+  float4 color = float4(0.0f);
 };
+
+static void accumulate_wet_sample(const float4 &sample_color,
+                                  const float factor,
+                                  const bool is_layer,
+                                  SampleWetPaintData &swptd)
+{
+  if (factor <= 0.0f) {
+    return;
+  }
+  if (is_layer) {
+    if (sample_color.w > 0.0f) {
+      const float weight = factor * sample_color.w;
+      swptd.color += float4(sample_color.xyz() * factor, weight);
+      swptd.tot_weight += weight;
+      swptd.tot_samples++;
+    }
+  }
+  else {
+    swptd.color += sample_color * factor;
+    swptd.tot_samples++;
+  }
+}
+
+static void finalize_wet_mix_color(const SampleWetPaintData &swptd,
+                                   const bool is_layer,
+                                   StrokeCache &cache,
+                                   float4 &r_wet_color,
+                                   float &r_wet_mix)
+{
+  r_wet_color = float4(0.0f);
+  r_wet_mix = cache.paint_brush.wet_mix;
+
+  bool has_sample = false;
+  if (is_layer) {
+    if (swptd.tot_weight > 0.0f && is_finite_v4(swptd.color)) {
+      r_wet_color = float4(math::clamp(swptd.color.xyz() / swptd.tot_weight, 0.0f, 1.0f), 1.0f);
+      has_sample = true;
+    }
+    else if (cache.first_time || cache.paint_brush.wet_mix_prev_color.w == 0.0f) {
+      r_wet_mix = 0.0f;
+      return;
+    }
+  }
+  else if (swptd.tot_samples > 0 && is_finite_v4(swptd.color)) {
+    r_wet_color = math::clamp(swptd.color / float(swptd.tot_samples), 0.0f, 1.0f);
+    has_sample = true;
+  }
+
+  if (has_sample || is_layer) {
+    if (cache.first_time && has_sample) {
+      cache.paint_brush.wet_mix_prev_color = r_wet_color;
+    }
+    if (!has_sample) {
+      r_wet_color = cache.paint_brush.wet_mix_prev_color;
+    }
+    r_wet_color = math::interpolate(
+        r_wet_color, cache.paint_brush.wet_mix_prev_color, cache.paint_brush.wet_persistence);
+    cache.paint_brush.wet_mix_prev_color = math::clamp(r_wet_color, 0.0f, 1.0f);
+  }
+}
 
 static void do_sample_wet_paint_task_mesh(const Depsgraph &depsgraph,
                                           const Object &object,
@@ -779,6 +854,7 @@ static void do_sample_wet_paint_task_mesh(const Depsgraph &depsgraph,
                                           const MeshAttributeData &attribute_data,
                                           const GSpan color_attribute,
                                           const bke::AttrDomain color_domain,
+                                          const bool is_layer,
                                           const Brush &brush,
                                           const bke::pbvh::MeshNode &node,
                                           ColorPaintLocalData &tls,
@@ -806,13 +882,9 @@ static void do_sample_wet_paint_task_mesh(const Depsgraph &depsgraph,
   filter_distances_with_radius(radius, distances, factors);
 
   for (const int i : verts.index_range()) {
-    if (factors[i] > 0.0f) {
-      swptd.color +=
-          color_vert_get(
-              faces, corner_verts, vert_to_face_map, color_attribute, color_domain, verts[i]) *
-          factors[i];
-      swptd.tot_samples++;
-    }
+    const float4 sampled = color_vert_get(
+        faces, corner_verts, vert_to_face_map, color_attribute, color_domain, verts[i]);
+    accumulate_wet_sample(sampled, factors[i], is_layer, swptd);
   }
 }
 
@@ -820,6 +892,8 @@ static void do_sample_wet_paint_task_multires(const Depsgraph &depsgraph,
                                               const Object &object,
                                               Multiresolution &multires,
                                               const bke::multiresolution::BaseTopology &base_topo,
+                                              const Span<float4> all_colors,
+                                              const bool is_layer,
                                               const Brush &brush,
                                               const bke::pbvh::MultiresNode &node,
                                               ColorPaintLocalData &tls,
@@ -832,7 +906,7 @@ static void do_sample_wet_paint_task_multires(const Depsgraph &depsgraph,
   const IndexRange node_range = node.range(multires.grid_size());
   const Span<float3> positions = multires.positions().slice(node_range);
   const Span<float3> normals = multires.normals().slice(node_range);
-  const Span<float4> colors = multires.colors().slice(node_range);
+  const Span<float4> colors = all_colors.slice(node_range);
 
   tls.opacity_factors.resize(positions.size());
   const MutableSpan<float> factors = tls.opacity_factors;
@@ -849,10 +923,7 @@ static void do_sample_wet_paint_task_multires(const Depsgraph &depsgraph,
   filter_distances_with_radius(radius, distances, factors);
 
   for (const int i : colors.index_range()) {
-    if (factors[i] > 0.0f) {
-      swptd.color += colors[i] * factors[i];
-      swptd.tot_samples++;
-    }
+    accumulate_wet_sample(colors[i], factors[i], is_layer, swptd);
   }
 }
 
@@ -874,6 +945,7 @@ static void do_paint_brush_mesh(const Depsgraph &depsgraph,
   const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
   const MeshAttributeData attribute_data(mesh);
 
+  const bool is_layer = bke::sculpt_layer::active_layer(mesh) != nullptr;
   bke::GSpanAttributeWriter color_attribute = active_color_attribute_for_write(mesh);
   if (!color_attribute) {
     return;
@@ -883,6 +955,7 @@ static void do_paint_brush_mesh(const Depsgraph &depsgraph,
 
   /* Wet paint color sampling. */
   float4 wet_color(0);
+  float effective_wet_mix = ss.cache->paint_brush.wet_mix;
   if (ss.cache->paint_brush.wet_mix > 0.0f) {
     threading::EnumerableThreadSpecific<ColorPaintLocalData> all_tls;
     const SampleWetPaintData swptd = threading::parallel_reduce(
@@ -902,6 +975,7 @@ static void do_paint_brush_mesh(const Depsgraph &depsgraph,
                                           attribute_data,
                                           color_attribute.span,
                                           color_attribute.domain,
+                                          is_layer,
                                           brush,
                                           nodes[i],
                                           tls,
@@ -912,21 +986,12 @@ static void do_paint_brush_mesh(const Depsgraph &depsgraph,
         [](const SampleWetPaintData &a, const SampleWetPaintData &b) {
           SampleWetPaintData joined{};
           joined.color = a.color + b.color;
+          joined.tot_weight = a.tot_weight + b.tot_weight;
           joined.tot_samples = a.tot_samples + b.tot_samples;
           return joined;
         });
 
-    if (swptd.tot_samples > 0 && is_finite_v4(swptd.color)) {
-      wet_color = math::clamp(swptd.color / float(swptd.tot_samples), 0.0f, 1.0f);
-
-      if (ss.cache->first_time) {
-        ss.cache->paint_brush.wet_mix_prev_color = wet_color;
-      }
-      wet_color = math::interpolate(wet_color,
-                                    ss.cache->paint_brush.wet_mix_prev_color,
-                                    ss.cache->paint_brush.wet_persistence);
-      ss.cache->paint_brush.wet_mix_prev_color = math::clamp(wet_color, 0.0f, 1.0f);
-    }
+    finalize_wet_mix_color(swptd, is_layer, *ss.cache, wet_color, effective_wet_mix);
   }
 
   if (ss.cache->paint_brush.mix_colors.is_empty()) {
@@ -949,6 +1014,7 @@ static void do_paint_brush_mesh(const Depsgraph &depsgraph,
                                  brush,
                                  mat,
                                  wet_color,
+                                 effective_wet_mix,
                                  nodes[i],
                                  tls,
                                  ss.cache->paint_brush.mix_colors,
@@ -967,18 +1033,23 @@ static void do_paint_brush_multires(const Depsgraph &depsgraph,
                                     const IndexMask &node_mask)
 {
   const SculptSession &ss = *ob.runtime->sculpt_session;
-  const Mesh &base_mesh = *id_cast<Mesh *>(ob.data);
+  Mesh &base_mesh = *id_cast<Mesh *>(ob.data);
   Multiresolution &multires = *base_mesh.multires;
   const bke::multiresolution::BaseTopology base_topo = multires.get_base_topology(base_mesh);
   bke::pbvh::Tree &pbvh = *ss.pbvh;
   const Span<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
 
-  multires.ensure_colors();
+  const bool is_layer = bke::sculpt_layer::active_layer(base_mesh) != nullptr;
+  const MutableSpan<float4> target_colors = is_layer ?
+                                                bke::sculpt_layer::active_layer_colors_for_write(
+                                                    base_mesh) :
+                                                multires.ensure_colors(base_mesh);
 
   /* Regular Paint mode. */
 
   /* Wet paint color sampling. */
   float4 wet_color(0);
+  float effective_wet_mix = ss.cache->paint_brush.wet_mix;
   if (ss.cache->paint_brush.wet_mix > 0.0f) {
     threading::EnumerableThreadSpecific<ColorPaintLocalData> all_tls;
     const SampleWetPaintData swptd = threading::parallel_reduce(
@@ -988,29 +1059,28 @@ static void do_paint_brush_multires(const Depsgraph &depsgraph,
         [&](const IndexRange range, SampleWetPaintData swptd) {
           ColorPaintLocalData &tls = all_tls.local();
           node_mask.slice(range).foreach_index([&](const int i) {
-            do_sample_wet_paint_task_multires(
-                depsgraph, ob, multires, base_topo, brush, nodes[i], tls, swptd);
+            do_sample_wet_paint_task_multires(depsgraph,
+                                              ob,
+                                              multires,
+                                              base_topo,
+                                              target_colors,
+                                              is_layer,
+                                              brush,
+                                              nodes[i],
+                                              tls,
+                                              swptd);
           });
           return swptd;
         },
         [](const SampleWetPaintData &a, const SampleWetPaintData &b) {
           SampleWetPaintData joined{};
           joined.color = a.color + b.color;
+          joined.tot_weight = a.tot_weight + b.tot_weight;
           joined.tot_samples = a.tot_samples + b.tot_samples;
           return joined;
         });
 
-    if (swptd.tot_samples > 0 && is_finite_v4(swptd.color)) {
-      wet_color = math::clamp(swptd.color / float(swptd.tot_samples), 0.0f, 1.0f);
-
-      if (ss.cache->first_time) {
-        ss.cache->paint_brush.wet_mix_prev_color = wet_color;
-      }
-      wet_color = math::interpolate(wet_color,
-                                    ss.cache->paint_brush.wet_mix_prev_color,
-                                    ss.cache->paint_brush.wet_persistence);
-      ss.cache->paint_brush.wet_mix_prev_color = math::clamp(wet_color, 0.0f, 1.0f);
-    }
+    finalize_wet_mix_color(swptd, is_layer, *ss.cache, wet_color, effective_wet_mix);
   }
 
   if (ss.cache->paint_brush.mix_colors.is_empty()) {
@@ -1029,11 +1099,17 @@ static void do_paint_brush_multires(const Depsgraph &depsgraph,
                                      brush,
                                      mat,
                                      wet_color,
+                                     effective_wet_mix,
                                      nodes[i],
                                      tls,
-                                     ss.cache->paint_brush.mix_colors);
+                                     ss.cache->paint_brush.mix_colors,
+                                     target_colors);
       },
       exec_mode::grain_size(1));
+
+  if (is_layer) {
+    multires.runtime->tag_curr_attr(bke::sculpt_layer::active_layer_color_attr_name(base_mesh));
+  }
 }
 
 void do_paint_brush(const Depsgraph &depsgraph,
@@ -1331,7 +1407,8 @@ static void do_smear_brush_task_multires(const Depsgraph &depsgraph,
                                          const Brush &brush,
                                          const float4x4 &mat,
                                          const bke::pbvh::MultiresNode &node,
-                                         ColorPaintLocalData &tls)
+                                         ColorPaintLocalData &tls,
+                                         const MutableSpan<float4> all_colors)
 {
   const SculptSession &ss = *object.runtime->sculpt_session;
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
@@ -1342,7 +1419,7 @@ static void do_smear_brush_task_multires(const Depsgraph &depsgraph,
   const Span<float3> positions = multires.positions();
   const Span<float3> node_positions = positions.slice(node_range);
   const Span<float3> node_normals = multires.normals().slice(node_range);
-  const MutableSpan<float4> node_colors = multires.colors_for_write().slice(node_range);
+  const MutableSpan<float4> node_colors = all_colors.slice(node_range);
 
   tls.opacity_factors.resize(node_positions.size());
   const MutableSpan<float> factors = tls.opacity_factors;
@@ -1479,17 +1556,20 @@ static void do_smear_brush_multires(const Depsgraph &depsgraph,
                                     const Brush &brush,
                                     const IndexMask &node_mask)
 {
-  const Mesh &base_mesh = *id_cast<Mesh *>(ob.data);
+  Mesh &base_mesh = *id_cast<Mesh *>(ob.data);
   Multiresolution &multires = *base_mesh.multires;
   const bke::multiresolution::BaseTopology base_topo = multires.get_base_topology(base_mesh);
   SculptSession &ss = *ob.runtime->sculpt_session;
   bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(ob);
   MutableSpan<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
 
-  const Span<float4> colors = multires.ensure_colors();
+  const bool is_layer = bke::sculpt_layer::active_layer(base_mesh) != nullptr;
+  const MutableSpan<float4> colors = is_layer ? bke::sculpt_layer::active_layer_colors_for_write(
+                                                    base_mesh) :
+                                                multires.ensure_colors(base_mesh);
 
   if (ss.cache->paint_brush.prev_colors.is_empty()) {
-    ss.cache->paint_brush.prev_colors = Array<float4>(colors);
+    ss.cache->paint_brush.prev_colors = Array<float4>(colors.as_span());
   }
 
   node_mask.foreach_index(
@@ -1508,10 +1588,13 @@ static void do_smear_brush_multires(const Depsgraph &depsgraph,
       [&](const int i) {
         ColorPaintLocalData &tls = all_tls.local();
         do_smear_brush_task_multires(
-            depsgraph, multires, base_topo, ob, brush, mat, nodes[i], tls);
+            depsgraph, multires, base_topo, ob, brush, mat, nodes[i], tls, colors);
       },
       exec_mode::grain_size(1));
 
+  if (is_layer) {
+    multires.runtime->tag_curr_attr(bke::sculpt_layer::active_layer_color_attr_name(base_mesh));
+  }
   pbvh.tag_attribute_changed(node_mask, base_mesh.active_color_attribute);
 }
 
@@ -1599,16 +1682,23 @@ void do_blur_brush(const Depsgraph &depsgraph,
     }
     case bke::pbvh::Type::Multires: {
       Multiresolution &multires = *mesh.multires;
-      multires.ensure_colors();
+      const bool is_layer = bke::sculpt_layer::active_layer(mesh) != nullptr;
+      const MutableSpan<float4> colors = is_layer ?
+                                             bke::sculpt_layer::active_layer_colors_for_write(
+                                                 mesh) :
+                                             multires.ensure_colors(mesh);
       const bke::multiresolution::BaseTopology base_topo = multires.get_base_topology(mesh);
       MutableSpan<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
       node_mask.foreach_index(
           [&](const int i) {
             ColorPaintLocalData &tls = all_tls.local();
             do_color_smooth_task_multires(
-                depsgraph, multires, base_topo, ob, brush, mat, nodes[i], tls);
+                depsgraph, multires, base_topo, ob, brush, mat, nodes[i], tls, colors);
           },
           exec_mode::grain_size(1));
+      if (is_layer) {
+        multires.runtime->tag_curr_attr(bke::sculpt_layer::active_layer_color_attr_name(mesh));
+      }
       pbvh.tag_attribute_changed(node_mask, mesh.active_color_attribute);
       return;
     }

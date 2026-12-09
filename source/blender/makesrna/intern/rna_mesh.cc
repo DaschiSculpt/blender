@@ -16,6 +16,8 @@
 #include "BKE_mesh_types.hh"
 #include "BKE_multiresolution.hh"
 
+#include "IMB_imbuf.hh"
+
 #include "RNA_define.hh"
 #include "RNA_enum_types.hh"
 #include "RNA_types.hh"
@@ -270,7 +272,10 @@ static void rna_Mesh_update_positions_tag(Main *bmain, Scene *scene, PointerRNA 
   rna_Mesh_update_data_legacy_deg_tag_all(bmain, scene, ptr);
 }
 
-static void rna_SculptLayer_update(bContext *C, PointerRNA *ptr)
+static void rna_SculptLayer_update_impl(bContext *C,
+                                        PointerRNA *ptr,
+                                        const bool update_positions,
+                                        const bool update_colors)
 {
   ID *id = ptr->owner_id;
   if (id == nullptr || id->us <= 0) {
@@ -278,14 +283,16 @@ static void rna_SculptLayer_update(bContext *C, PointerRNA *ptr)
   }
 
   Object *ob = CTX_data_active_object(C);
-  Depsgraph *depsgraph = CTX_data_depsgraph_pointer(C);
-  if (ob != nullptr && depsgraph != nullptr && ob->data == id &&
+  Depsgraph *depsgraph = update_positions ? CTX_data_depsgraph_pointer(C) : nullptr;
+  if (ob != nullptr && (!update_positions || depsgraph != nullptr) && ob->data == id &&
       (ob->mode & OB_MODE_SCULPT) != 0 && id->us == 1)
   {
     const SculptLayer &changed_layer = *static_cast<const SculptLayer *>(ptr->data);
-    const bool positions_updated = bke::sculpt_layer::update_eval_positions(
-        *ob, *depsgraph, changed_layer);
-    if (positions_updated) {
+    const bool positions_ok = !update_positions || bke::sculpt_layer::update_eval_positions(
+                                                       *ob, *depsgraph, changed_layer);
+    const bool colors_ok = !update_colors ||
+                           bke::sculpt_layer::update_eval_colors(*ob, changed_layer);
+    if (positions_ok && colors_ok) {
       DEG_id_tag_update(&ob->id, ID_RECALC_SHADING);
       WM_main_add_notifier(NC_OBJECT | ND_DRAW, &ob);
       WM_main_add_notifier(NC_GEOM | ND_DATA, id);
@@ -297,67 +304,20 @@ static void rna_SculptLayer_update(bContext *C, PointerRNA *ptr)
   WM_main_add_notifier(NC_GEOM | ND_DATA, id);
 }
 
-#  define SCULPT_LAYER_SLIDER_TOL 0.001f
-
-static void rna_SculptLayer_opacity_set(PointerRNA *ptr, float value)
+static void rna_SculptLayer_update(bContext *C, PointerRNA *ptr)
 {
-  SculptLayer *layer = static_cast<SculptLayer *>(ptr->data);
-  layer->opacity = math::clamp(value, layer->slider_min, layer->slider_max);
+  rna_SculptLayer_update_impl(C, ptr, true, true);
 }
 
-static void rna_SculptLayer_opacity_range(
-    PointerRNA *ptr, float *min, float *max, float * /*softmin*/, float * /*softmax*/)
+static void rna_SculptLayer_displacement_update(bContext *C, PointerRNA *ptr)
 {
-  const SculptLayer *layer = static_cast<const SculptLayer *>(ptr->data);
-
-  *min = layer->slider_min;
-  *max = layer->slider_max;
+  rna_SculptLayer_update_impl(C, ptr, true, false);
 }
 
-static void rna_SculptLayer_slider_min_range(
-    PointerRNA *ptr, float *min, float *max, float * /*softmin*/, float * /*softmax*/)
+static void rna_SculptLayer_color_update(bContext *C, PointerRNA *ptr)
 {
-  const SculptLayer *layer = static_cast<const SculptLayer *>(ptr->data);
-
-  *min = -10.0f;
-  *max = layer->slider_max - SCULPT_LAYER_SLIDER_TOL;
+  rna_SculptLayer_update_impl(C, ptr, false, true);
 }
-
-static void rna_SculptLayer_slider_min_set(PointerRNA *ptr, float value)
-{
-  SculptLayer *layer = static_cast<SculptLayer *>(ptr->data);
-  float min, max, softmin, softmax;
-
-  rna_SculptLayer_slider_min_range(ptr, &min, &max, &softmin, &softmax);
-  layer->slider_min = math::clamp(value, min, max);
-}
-
-static void rna_SculptLayer_slider_max_range(
-    PointerRNA *ptr, float *min, float *max, float * /*softmin*/, float * /*softmax*/)
-{
-  const SculptLayer *layer = static_cast<const SculptLayer *>(ptr->data);
-
-  *min = layer->slider_min + SCULPT_LAYER_SLIDER_TOL;
-  *max = 10.0f;
-}
-
-static void rna_SculptLayer_slider_max_set(PointerRNA *ptr, float value)
-{
-  SculptLayer *layer = static_cast<SculptLayer *>(ptr->data);
-  float min, max, softmin, softmax;
-
-  rna_SculptLayer_slider_max_range(ptr, &min, &max, &softmin, &softmax);
-  layer->slider_max = math::clamp(value, min, max);
-}
-
-static void rna_SculptLayer_update_minmax(bContext *C, PointerRNA *ptr)
-{
-  SculptLayer *layer = static_cast<SculptLayer *>(ptr->data);
-  layer->opacity = math::clamp(layer->opacity, layer->slider_min, layer->slider_max);
-  rna_SculptLayer_update(C, ptr);
-}
-
-#  undef SCULPT_LAYER_SLIDER_TOL
 
 /** \} */
 
@@ -3238,7 +3198,7 @@ static void rna_def_sculpt_layer(BlenderRNA *brna)
   StructRNA *srna = RNA_def_struct(brna, "SculptLayer", nullptr);
   RNA_def_struct_sdna(srna, "SculptLayer");
   RNA_def_struct_path_func(srna, "rna_SculptLayer_path");
-  RNA_def_struct_ui_text(srna, "Sculpt Layer", "A sculpt displacement layer");
+  RNA_def_struct_ui_text(srna, "Sculpt Layer", "Sculpt Layer");
   RNA_def_struct_ui_icon(srna, ICON_SCULPTMODE_HLT);
 
   PropertyRNA *prop = RNA_def_property(srna, "name", PROP_STRING, PROP_NONE);
@@ -3246,45 +3206,96 @@ static void rna_def_sculpt_layer(BlenderRNA *brna)
   RNA_def_property_string_sdna(prop, nullptr, "name");
   RNA_def_property_string_maxlength(prop, 64);
   RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_SculptLayer_name_set");
-  RNA_def_property_ui_text(prop, "Name", "Unique name of this sculpt layer");
+  RNA_def_property_ui_text(prop, "Name", "Layer name");
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
   RNA_def_property_update(prop, 0, "rna_SculptLayer_name_update");
 
   prop = RNA_def_property(srna, "opacity", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_float_sdna(prop, nullptr, "opacity");
   RNA_def_property_float_default(prop, 1.0f);
-  RNA_def_property_float_funcs(
-      prop, nullptr, "rna_SculptLayer_opacity_set", "rna_SculptLayer_opacity_range");
-  RNA_def_property_ui_range(prop, -10.0f, 10.0f, 10, 3);
-  RNA_def_property_ui_text(prop, "Opacity", "Blending factor of the layer displacement");
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Opacity", "Layer opacity");
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
   RNA_def_property_update(prop, 0, "rna_SculptLayer_update");
+
+  prop = RNA_def_property(srna, "displacement_weight", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "displacement_weight");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, -10.0f, 10.0f);
+  RNA_def_property_ui_range(prop, -1.0f, 1.0f, 10, 3);
+  RNA_def_property_ui_text(prop, "Displacement Weight", "Layer displacement weight");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_SculptLayer_displacement_update");
+
+  prop = RNA_def_property(srna, "color_weight", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_sdna(prop, nullptr, "color_weight");
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_range(prop, 0.0f, 1.0f);
+  RNA_def_property_ui_text(prop, "Color Weight", "Layer color weight");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_SculptLayer_color_update");
+
+  prop = RNA_def_property(srna, "is_displacement_visible", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "is_displacement_visible", 0);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(prop, "Displacement Visible", "Layer displacement visible");
+  RNA_def_property_ui_icon(prop, ICON_CHECKBOX_DEHLT, 1);
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_SculptLayer_displacement_update");
+
+  prop = RNA_def_property(srna, "is_color_visible", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "is_color_visible", 0);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(prop, "Color Visible", "Layer color visible");
+  RNA_def_property_ui_icon(prop, ICON_CHECKBOX_DEHLT, 1);
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_SculptLayer_color_update");
+
+  static const EnumPropertyItem rna_enum_sculpt_layer_blend_items[] = {
+      {IMB_BLEND_MIX, "MIX", 0, "Mix", "Use Mix blending mode"},
+      RNA_ENUM_ITEM_SEPR,
+      {IMB_BLEND_DARKEN, "DARKEN", 0, "Darken", "Use Darken blending mode"},
+      {IMB_BLEND_MUL, "MUL", 0, "Multiply", "Use Multiply blending mode"},
+      {IMB_BLEND_COLORBURN, "COLORBURN", 0, "Color Burn", "Use Color Burn blending mode"},
+      {IMB_BLEND_LINEARBURN, "LINEARBURN", 0, "Linear Burn", "Use Linear Burn blending mode"},
+      RNA_ENUM_ITEM_SEPR,
+      {IMB_BLEND_LIGHTEN, "LIGHTEN", 0, "Lighten", "Use Lighten blending mode"},
+      {IMB_BLEND_SCREEN, "SCREEN", 0, "Screen", "Use Screen blending mode"},
+      {IMB_BLEND_COLORDODGE, "COLORDODGE", 0, "Color Dodge", "Use Color Dodge blending mode"},
+      {IMB_BLEND_ADD, "ADD", 0, "Add", "Use Add blending mode"},
+      RNA_ENUM_ITEM_SEPR,
+      {IMB_BLEND_OVERLAY, "OVERLAY", 0, "Overlay", "Use Overlay blending mode"},
+      {IMB_BLEND_SOFTLIGHT, "SOFTLIGHT", 0, "Soft Light", "Use Soft Light blending mode"},
+      {IMB_BLEND_HARDLIGHT, "HARDLIGHT", 0, "Hard Light", "Use Hard Light blending mode"},
+      {IMB_BLEND_VIVIDLIGHT, "VIVIDLIGHT", 0, "Vivid Light", "Use Vivid Light blending mode"},
+      {IMB_BLEND_LINEARLIGHT, "LINEARLIGHT", 0, "Linear Light", "Use Linear Light blending mode"},
+      {IMB_BLEND_PINLIGHT, "PINLIGHT", 0, "Pin Light", "Use Pin Light blending mode"},
+      RNA_ENUM_ITEM_SEPR,
+      {IMB_BLEND_DIFFERENCE, "DIFFERENCE", 0, "Difference", "Use Difference blending mode"},
+      {IMB_BLEND_EXCLUSION, "EXCLUSION", 0, "Exclusion", "Use Exclusion blending mode"},
+      {IMB_BLEND_SUB, "SUB", 0, "Subtract", "Use Subtract blending mode"},
+      RNA_ENUM_ITEM_SEPR,
+      {IMB_BLEND_HUE, "HUE", 0, "Hue", "Use Hue blending mode"},
+      {IMB_BLEND_SATURATION, "SATURATION", 0, "Saturation", "Use Saturation blending mode"},
+      {IMB_BLEND_COLOR, "COLOR", 0, "Color", "Use Color blending mode"},
+      {IMB_BLEND_LUMINOSITY, "LUMINOSITY", 0, "Luminosity", "Use Luminosity blending mode"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "blend_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "color_blend_mode");
+  RNA_def_property_enum_items(prop, rna_enum_sculpt_layer_blend_items);
+  RNA_def_property_enum_default(prop, IMB_BLEND_MIX);
+  RNA_def_property_ui_text(prop, "Blend Mode", "Blending mode for the layer colors");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_SculptLayer_color_update");
 
   prop = RNA_def_property(srna, "is_visible", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(prop, nullptr, "is_visible", 0);
-  RNA_def_property_ui_text(prop, "Visible", "Whether this layer contributes to the mesh shape");
+  RNA_def_property_ui_text(prop, "Visible", "Layer visible");
   RNA_def_property_ui_icon(prop, ICON_HIDE_ON, 1);
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
   RNA_def_property_update(prop, 0, "rna_SculptLayer_update");
-
-  prop = RNA_def_property(srna, "slider_min", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_float_sdna(prop, nullptr, "slider_min");
-  RNA_def_property_range(prop, -10.0f, 10.0f);
-  RNA_def_property_float_funcs(
-      prop, nullptr, "rna_SculptLayer_slider_min_set", "rna_SculptLayer_slider_min_range");
-  RNA_def_property_ui_text(prop, "Slider Min", "Minimum for opacity slider");
-  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
-  RNA_def_property_update(prop, 0, "rna_SculptLayer_update_minmax");
-
-  prop = RNA_def_property(srna, "slider_max", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_float_sdna(prop, nullptr, "slider_max");
-  RNA_def_property_range(prop, -10.0f, 10.0f);
-  RNA_def_property_float_default(prop, 1.0f);
-  RNA_def_property_float_funcs(
-      prop, nullptr, "rna_SculptLayer_slider_max_set", "rna_SculptLayer_slider_max_range");
-  RNA_def_property_ui_text(prop, "Slider Max", "Maximum for opacity slider");
-  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE | PROP_NO_DEG_UPDATE);
-  RNA_def_property_update(prop, 0, "rna_SculptLayer_update_minmax");
 }
 
 static void rna_def_multiresolution_properties(BlenderRNA *brna)

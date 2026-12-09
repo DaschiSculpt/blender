@@ -318,6 +318,22 @@ struct LayerSnapshot {
   bool layers_active = false;
 };
 
+struct ColorStorageBackup {
+  bool valid = false;
+  bke::AttrDomain domain = bke::AttrDomain::Point;
+  bke::AttrType type = bke::AttrType::ColorFloat;
+  bool is_single = false;
+  int64_t size = 0;
+  Vector<std::byte> bytes;
+};
+
+struct BaseColorBackup {
+  std::string base_name;
+  ColorStorageBackup base;
+  ColorStorageBackup curr;
+  ColorStorageBackup top;
+};
+
 enum class StorageUndoOpType {
   Subdivide,
   SwitchLevel,
@@ -376,6 +392,7 @@ struct SculptUndoStep {
   Vector<storage_undo::AttributeDiff> top_diffs;
   Vector<storage_undo::AttributeDiff> curr_diffs;
   Vector<storage_undo::AttributeDiff> face_diffs;
+  storage_undo::BaseColorBackup color_backup;
 };
 
 }  // namespace ed::sculpt_paint::undo

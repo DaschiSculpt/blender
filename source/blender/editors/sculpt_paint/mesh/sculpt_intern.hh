@@ -30,6 +30,7 @@
 #include "DNA_brush_enums.h"
 #include "DNA_brush_types.h"
 
+#include "ED_sculpt.hh"
 #include "ED_view3d.hh"
 
 namespace blender {
@@ -73,13 +74,10 @@ class Tree;
 
 namespace ed::sculpt_paint {
 namespace layer {
-/* Refresh sculpt display positions after sculpt-layer data changed. Shared by the layer
- * operators and storage-undo restore. Only ever updates layers-only fast-path state in place
- * (multires eval positions and the session display buffer, i.e. evaluation A == B). Returns
- * true when anything beyond that is needed (modifiers, shape keys: evaluation B), in which
- * case the caller owns tagging ID_RECALC_GEOMETRY. Anything left stale by the fast path is
- * cleaned up by sculptsession_update after the reevaluation it triggers. */
+
 bool sync_after_layer_change(Object &object, const Depsgraph &depsgraph, bool positions_changed);
+
+void tag_colors_changed(Object &object);
 }  // namespace layer
 }  // namespace ed::sculpt_paint
 

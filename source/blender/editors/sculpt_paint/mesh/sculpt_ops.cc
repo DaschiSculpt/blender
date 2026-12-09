@@ -13,6 +13,7 @@
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_string_utils.hh"
+#include "BLI_task.hh"
 
 #include "BLT_translation.hh"
 
@@ -526,6 +527,45 @@ static float final_mask_get(const float current_mask,
   return new_mask;
 }
 
+static Array<float4> calc_mask_colors_mesh(const Mesh &mesh)
+{
+  const OffsetIndices<int> faces = mesh.faces();
+  const Span<int> corner_verts = mesh.corner_verts();
+  const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
+  const bke::AttributeAccessor attributes = mesh.attributes();
+  const bke::GAttributeReader base_attr = attributes.lookup(mesh.active_color_attribute);
+
+  Array<float4> result(mesh.verts_num);
+  if (!base_attr ||
+      !bke::mesh::is_color_attribute(
+          {base_attr.domain, bke::cpp_type_to_attribute_type(base_attr.varray.type())}))
+  {
+    result.fill(float4(1.0f));
+  }
+  else if (base_attr.varray.is_single()) {
+    result.fill(bke::sculpt_layer::base_color_single(mesh).value_or(float4(1.0f)));
+  }
+  else {
+    const GVArraySpan base_colors = *base_attr;
+    threading::parallel_for(IndexRange(mesh.verts_num), 4096, [&](const IndexRange range) {
+      for (const int vert : range) {
+        result[vert] = color::color_vert_get(
+            faces, corner_verts, vert_to_face_map, base_colors, base_attr.domain, vert);
+      }
+    });
+  }
+
+  const Vector<bke::sculpt_layer::ColorLayerEvalInput> layers =
+      bke::sculpt_layer::gather_visible_color_layers(mesh);
+  if (!layers.is_empty()) {
+    threading::parallel_for(result.index_range(), 4096, [&](const IndexRange range) {
+      bke::sculpt_layer::eval_color_layers(
+          result.as_mutable_span().slice(range), range, layers.as_span());
+    });
+  }
+  return result;
+}
+
 static void mask_by_color_contiguous_mesh(const Depsgraph &depsgraph,
                                           Object &object,
                                           const int vert,
@@ -536,10 +576,8 @@ static void mask_by_color_contiguous_mesh(const Depsgraph &depsgraph,
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Mesh &mesh = *id_cast<const Mesh *>(object.data);
   const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
-  const bke::AttributeAccessor attributes = mesh.attributes();
-  const VArraySpan colors = *attributes.lookup_or_default<ColorGeometry4f>(
-      mesh.active_color_attribute, bke::AttrDomain::Point, {});
-  const float4 active_color = float4(colors[vert]);
+  const Array<float4> colors = calc_mask_colors_mesh(mesh);
+  const float4 active_color = colors[vert];
 
   Array<float> new_mask(mesh.verts_num, invert ? 1.0f : 0.0f);
 
@@ -547,7 +585,7 @@ static void mask_by_color_contiguous_mesh(const Depsgraph &depsgraph,
   flood.add_initial(vert);
 
   flood.execute(object, vert_to_face_map, [&](int /*from_v*/, int to_v) {
-    const float4 current_color = float4(colors[to_v]);
+    const float4 current_color = colors[to_v];
 
     float new_vertex_mask = color_delta_get(
         current_color.xyz(), active_color.xyz(), threshold, invert);
@@ -578,10 +616,8 @@ static void mask_by_color_full_mesh(const Depsgraph &depsgraph,
 {
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const Mesh &mesh = *id_cast<const Mesh *>(object.data);
-  const bke::AttributeAccessor attributes = mesh.attributes();
-  const VArraySpan colors = *attributes.lookup_or_default<ColorGeometry4f>(
-      mesh.active_color_attribute, bke::AttrDomain::Point, {});
-  const float4 active_color = float4(colors[vert]);
+  const Array<float4> colors = calc_mask_colors_mesh(mesh);
+  const float4 active_color = colors[vert];
 
   IndexMaskMemory memory;
   const IndexMask node_mask = bke::pbvh::all_leaf_nodes(pbvh, memory);
@@ -589,7 +625,7 @@ static void mask_by_color_full_mesh(const Depsgraph &depsgraph,
   update_mask_mesh(
       depsgraph, object, node_mask, [&](MutableSpan<float> node_masks, const Span<int> verts) {
         for (const int i : verts.index_range()) {
-          const float4 current_color = float4(colors[verts[i]]);
+          const float4 current_color = colors[verts[i]];
           const float current_mask = node_masks[i];
           const float new_mask = color_delta_get(
               active_color.xyz(), current_color.xyz(), threshold, invert);
@@ -602,6 +638,7 @@ static void mask_by_color_contiguous_multires(const Depsgraph &depsgraph,
                                               Object &object,
                                               Multiresolution &multires,
                                               const bke::multiresolution::BaseTopology &base_topo,
+                                              const Span<float4> colors,
                                               const int vert,
                                               const float threshold,
                                               const bool invert,
@@ -612,8 +649,7 @@ static void mask_by_color_contiguous_multires(const Depsgraph &depsgraph,
   const int grid_size = multires.grid_size();
   const int verts_num = multires.verts_num();
   const bke::multiresolution::OffsetsSpan offsets = pbvh.offsets;
-  const Span<float4> colors = multires.colors();
-  const float4 active_color = float4(colors[vert]);
+  const float4 active_color = colors[vert];
 
   Array<float> new_mask(verts_num, invert ? 1.0f : 0.0f);
 
@@ -623,7 +659,7 @@ static void mask_by_color_contiguous_multires(const Depsgraph &depsgraph,
 
   flood.execute(object, multires, base_topo, [&](MultiresCoord /*from*/, MultiresCoord to) {
     const int to_idx = to.to_index(offsets);
-    const float4 current_color = float4(colors[to_idx]);
+    const float4 current_color = colors[to_idx];
 
     float new_vertex_mask = color_delta_get(
         current_color.xyz(), active_color.xyz(), threshold, invert);
@@ -653,6 +689,7 @@ static void mask_by_color_contiguous_multires(const Depsgraph &depsgraph,
 static void mask_by_color_full_multires(const Depsgraph &depsgraph,
                                         Object &object,
                                         Multiresolution &multires,
+                                        const Span<float4> colors,
                                         const int vert,
                                         const float threshold,
                                         const bool invert,
@@ -660,8 +697,7 @@ static void mask_by_color_full_multires(const Depsgraph &depsgraph,
 {
   const bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   const int grid_size = multires.grid_size();
-  const Span<float4> colors = multires.colors();
-  const float4 active_color = float4(colors[vert]);
+  const float4 active_color = colors[vert];
 
   IndexMaskMemory memory;
   const IndexMask node_mask = bke::pbvh::all_leaf_nodes(pbvh, memory);
@@ -673,7 +709,7 @@ static void mask_by_color_full_multires(const Depsgraph &depsgraph,
                              [&](MutableSpan<float> node_masks, bke::pbvh::MultiresNode &node) {
                                for (const int vert : node.range(grid_size)) {
                                  const int node_vert = vert - node.offset();
-                                 const float4 current_color = float4(colors[vert]);
+                                 const float4 current_color = colors[vert];
                                  const float current_mask = node_masks[node_vert];
                                  const float new_mask = color_delta_get(
                                      active_color.xyz(), current_color.xyz(), threshold, invert);
@@ -743,18 +779,47 @@ static wmOperatorStatus mask_by_color(bContext *C, wmOperator *op, const float2 
       const Mesh &base_mesh = *id_cast<const Mesh *>(ob.data);
       Multiresolution &multires = *base_mesh.multires;
 
-      if (multires.colors().is_empty()) {
+      const Vector<bke::sculpt_layer::ColorLayerEvalInput> layers =
+          bke::sculpt_layer::gather_visible_color_layers(base_mesh);
+      const std::optional<float4> single_color = bke::sculpt_layer::base_color_single(base_mesh);
+      if (multires.colors().is_empty() && layers.is_empty() && !single_color) {
         return OPERATOR_CANCELLED;
+      }
+
+      Array<float4> eval_colors;
+      Span<float4> colors = multires.colors();
+      if (!layers.is_empty() || colors.is_empty()) {
+        eval_colors.reinitialize(multires.verts_num());
+        if (colors.is_empty()) {
+          eval_colors.fill(single_color.value_or(float4(1.0f)));
+        }
+        else {
+          eval_colors.as_mutable_span().copy_from(colors);
+        }
+        if (!layers.is_empty()) {
+          threading::parallel_for(eval_colors.index_range(), 4096, [&](const IndexRange range) {
+            bke::sculpt_layer::eval_color_layers(
+                eval_colors.as_mutable_span().slice(range), range, layers.as_span());
+          });
+        }
+        colors = eval_colors;
       }
 
       const bke::multiresolution::BaseTopology &base_topo = multires.get_base_topology(base_mesh);
       if (RNA_boolean_get(op->ptr, "contiguous")) {
-        mask_by_color_contiguous_multires(
-            *depsgraph, ob, multires, base_topo, active_vert, threshold, invert, preserve_mask);
+        mask_by_color_contiguous_multires(*depsgraph,
+                                          ob,
+                                          multires,
+                                          base_topo,
+                                          colors,
+                                          active_vert,
+                                          threshold,
+                                          invert,
+                                          preserve_mask);
       }
       else {
         mask_by_color_full_multires(
-            *depsgraph, ob, multires, active_vert, threshold, invert, preserve_mask);
+            *depsgraph, ob, multires, colors, active_vert, threshold, invert, preserve_mask);
       }
       break;
     }

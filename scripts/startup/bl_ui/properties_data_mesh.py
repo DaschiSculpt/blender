@@ -223,10 +223,24 @@ def draw_sculpt_layers(layout, mesh):
         col.use_property_split = True
         col.use_property_decorate = False
         col.prop(layer, "opacity", text="Opacity", slider=True)
+        col.prop(layer, "blend_mode", text="Blend Mode")
 
-        sub = col.column(align=True)
-        sub.prop(layer, "slider_min", text="Range Min")
-        sub.prop(layer, "slider_max", text="Range Max")
+        col.separator()
+
+        for label, toggle_prop, weight_prop in (
+            ("Displacement", "is_displacement_visible", "displacement_weight"),
+            ("Color", "is_color_visible", "color_weight"),
+        ):
+            split = col.split(factor=col.property_split_factor, align=True)
+            label_col = split.column(align=True)
+            label_col.alignment = 'RIGHT'
+            label_col.label(text=label)
+            sub = split.row(align=True)
+            sub.use_property_split = False
+            sub.prop(layer, toggle_prop, text="", icon_only=True)
+            sub_weight = sub.row(align=True)
+            sub_weight.active = getattr(layer, toggle_prop)
+            sub_weight.prop(layer, weight_prop, text="", slider=True)
 
 
 class DATA_PT_sculpt_layers(MeshButtonsPanel, Panel):

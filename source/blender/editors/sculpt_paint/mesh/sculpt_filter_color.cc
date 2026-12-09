@@ -23,6 +23,7 @@
 #include "BKE_object_types.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
+#include "BKE_sculpt_layer.hh"
 
 #include "IMB_colormanagement.hh"
 
@@ -234,6 +235,82 @@ static void contrast_filter(const Span<float4> orig_colors,
   }
 }
 
+static void apply_non_smooth_color_filter(const FilterType mode,
+                                          const float3 &filter_fill_color,
+                                          const bool is_layer,
+                                          const Span<float4> orig_colors,
+                                          const MutableSpan<float> factors,
+                                          const MutableSpan<float4> new_colors)
+{
+  for (const int i : new_colors.index_range()) {
+    new_colors[i][3] = orig_colors[i][3];
+  }
+
+  constexpr int64_t inline_capacity = std::max(bke::pbvh::MESH_LEAF_LIMIT,
+                                               bke::pbvh::MULTIRES_LEAF_LIMIT);
+  Array<float4, inline_capacity> straight_colors;
+  Span<float4> src_colors = orig_colors;
+  if (is_layer && mode != FilterType::Fill) {
+    straight_colors.reinitialize(orig_colors.size());
+    for (const int i : orig_colors.index_range()) {
+      const float4 &orig = orig_colors[i];
+      if (orig.w > 1e-6f) {
+        const float inv_alpha = 1.0f / orig.w;
+        straight_colors[i] = float4(orig.xyz() * inv_alpha, orig.w);
+      }
+      else {
+        straight_colors[i] = float4(0.0f);
+      }
+    }
+    src_colors = straight_colors;
+  }
+
+  switch (mode) {
+    case FilterType::Fill:
+      fill_filter(filter_fill_color, src_colors, factors, new_colors);
+      break;
+    case FilterType::Hue:
+      hue_filter(src_colors, factors, new_colors);
+      break;
+    case FilterType::Saturation:
+      saturation_filter(src_colors, factors, new_colors);
+      break;
+    case FilterType::Value:
+      value_filter(src_colors, factors, new_colors);
+      break;
+    case FilterType::Red:
+      component_filter(0, src_colors, factors, new_colors);
+      break;
+    case FilterType::Green:
+      component_filter(1, src_colors, factors, new_colors);
+      break;
+    case FilterType::Blue:
+      component_filter(2, src_colors, factors, new_colors);
+      break;
+    case FilterType::Brightness:
+      brightness_filter(src_colors, factors, new_colors);
+      break;
+    case FilterType::Contrast:
+      contrast_filter(src_colors, factors, new_colors);
+      break;
+    case FilterType::Smooth:
+      BLI_assert_unreachable();
+      break;
+  }
+
+  if (is_layer && mode != FilterType::Fill) {
+    for (const int i : new_colors.index_range()) {
+      const float alpha = orig_colors[i].w;
+      if (alpha > 1e-6f) {
+        new_colors[i] = float4(math::clamp(new_colors[i].xyz(), 0.0f, 1.0f) * alpha, alpha);
+      }
+      else {
+        new_colors[i] = float4(0.0f);
+      }
+    }
+  }
+}
+
 static void color_filter_task_mesh(const Depsgraph &depsgraph,
                                    Object &ob,
                                    const OffsetIndices<int> faces,
@@ -243,6 +320,7 @@ static void color_filter_task_mesh(const Depsgraph &depsgraph,
                                    const FilterType mode,
                                    const float filter_strength,
                                    const float3 &filter_fill_color,
+                                   const bool is_layer,
                                    const bke::pbvh::MeshNode &node,
                                    LocalData &tls,
                                    bke::GSpanAttributeWriter &color_attribute)
@@ -259,109 +337,66 @@ static void color_filter_task_mesh(const Depsgraph &depsgraph,
 
   Array<float4, bke::pbvh::MESH_LEAF_LIMIT> new_colors(verts.size());
 
-  /* Copy alpha. */
-  for (const int i : verts.index_range()) {
-    new_colors[i][3] = orig_colors[i][3];
-  }
+  if (mode == FilterType::Smooth) {
+    clamp_factors(factors, -1.0f, 1.0f);
 
-  switch (mode) {
-    case FilterType::Fill: {
-      fill_filter(filter_fill_color, orig_colors, factors, new_colors);
-      break;
+    Array<float4, bke::pbvh::MESH_LEAF_LIMIT> colors(verts.size());
+    for (const int i : verts.index_range()) {
+      colors[i] = color_vert_get(faces,
+                                 corner_verts,
+                                 vert_to_face_map,
+                                 color_attribute.span,
+                                 color_attribute.domain,
+                                 verts[i]);
     }
-    case FilterType::Hue: {
-      hue_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Saturation: {
-      saturation_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Value: {
-      value_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Red: {
-      component_filter(0, orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Green: {
-      component_filter(1, orig_colors, factors, new_colors);
 
-      break;
-    }
-    case FilterType::Blue: {
-      component_filter(2, orig_colors, factors, new_colors);
+    const GroupedSpan<int> neighbors = calc_vert_neighbors(
+        faces, corner_verts, vert_to_face_map, {}, verts, tls.neighbor_offsets, tls.neighbor_data);
 
-      break;
-    }
-    case FilterType::Brightness: {
-      brightness_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Contrast: {
-      contrast_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Smooth: {
-      clamp_factors(factors, -1.0f, 1.0f);
-
-      Array<float4, bke::pbvh::MESH_LEAF_LIMIT> colors(verts.size());
-      for (const int i : verts.index_range()) {
-        colors[i] = color_vert_get(faces,
+    Array<float4, bke::pbvh::MESH_LEAF_LIMIT> average_colors(verts.size());
+    smooth::neighbor_color_average(faces,
                                    corner_verts,
                                    vert_to_face_map,
                                    color_attribute.span,
                                    color_attribute.domain,
-                                   verts[i]);
+                                   neighbors,
+                                   average_colors);
+
+    for (const int i : verts.index_range()) {
+      const int vert = verts[i];
+
+      if (factors[i] < 0.0f) {
+        interp_v4_v4v4(average_colors[i], average_colors[i], colors[i], 0.5f);
       }
 
-      const GroupedSpan<int> neighbors = calc_vert_neighbors(faces,
-                                                             corner_verts,
-                                                             vert_to_face_map,
-                                                             {},
-                                                             verts,
-                                                             tls.neighbor_offsets,
-                                                             tls.neighbor_data);
+      bool copy_alpha = colors[i][3] == average_colors[i][3];
 
-      Array<float4, bke::pbvh::MESH_LEAF_LIMIT> average_colors(verts.size());
-      smooth::neighbor_color_average(faces,
-                                     corner_verts,
-                                     vert_to_face_map,
-                                     color_attribute.span,
-                                     color_attribute.domain,
-                                     neighbors,
-                                     average_colors);
+      if (factors[i] < 0.0f) {
+        float4 delta_color;
 
-      for (const int i : verts.index_range()) {
-        const int vert = verts[i];
-
-        if (factors[i] < 0.0f) {
-          interp_v4_v4v4(average_colors[i], average_colors[i], colors[i], 0.5f);
-        }
-
-        bool copy_alpha = colors[i][3] == average_colors[i][3];
-
-        if (factors[i] < 0.0f) {
-          float4 delta_color;
-
-          /* Unsharp mask. */
-          delta_color = ss.filter_cache->pre_smoothed_color[vert] - average_colors[i];
-          new_colors[i] += delta_color * factors[i];
-        }
-        else {
-          new_colors[i] = math::interpolate(colors[i], average_colors[i], factors[i]);
-        }
-
-        new_colors[i] = math::clamp(new_colors[i], 0.0f, 1.0f);
-
-        /* Prevent accumulated numeric error from corrupting alpha. */
-        if (copy_alpha) {
-          new_colors[i][3] = average_colors[i][3];
-        }
+        /* Unsharp mask. */
+        delta_color = ss.filter_cache->pre_smoothed_color[vert] - average_colors[i];
+        new_colors[i] = colors[i] + delta_color * factors[i];
       }
-      break;
+      else {
+        new_colors[i] = math::interpolate(colors[i], average_colors[i], factors[i]);
+      }
+
+      new_colors[i] = math::clamp(new_colors[i], 0.0f, 1.0f);
+
+      /* Prevent accumulated numeric error from corrupting alpha. */
+      if (copy_alpha) {
+        new_colors[i][3] = average_colors[i][3];
+      }
+      if (is_layer) {
+        const float alpha = new_colors[i][3];
+        new_colors[i] = float4(math::clamp(new_colors[i].xyz(), 0.0f, alpha), alpha);
+      }
     }
+  }
+  else {
+    apply_non_smooth_color_filter(
+        mode, filter_fill_color, is_layer, orig_colors, factors, new_colors);
   }
 
   for (const int i : verts.index_range()) {
@@ -382,15 +417,17 @@ static void color_filter_task_multires(const Depsgraph &depsgraph,
                                        const FilterType mode,
                                        const float filter_strength,
                                        const float3 filter_fill_color,
-                                       const bke::pbvh::MultiresNode &node)
+                                       const bool is_layer,
+                                       const bke::pbvh::MultiresNode &node,
+                                       const MutableSpan<float4> all_colors)
 {
   SculptSession &ss = *ob.runtime->sculpt_session;
   const bke::pbvh::Tree &pbvh = *ss.pbvh;
   const int grid_size = multires.grid_size();
   const Span<bool> hidden_verts = multires.hidden_verts();
-  const Span<float4> global_colors = multires.colors();
+  const Span<float4> global_colors = all_colors;
   const IndexRange node_range = node.range(grid_size);
-  const MutableSpan<float4> node_colors = multires.colors_for_write().slice(node_range);
+  const MutableSpan<float4> node_colors = all_colors.slice(node_range);
   const Span<float4> orig_colors = orig_color_data_get_multires(ob, node);
 
   Array<float, bke::pbvh::MULTIRES_LEAF_LIMIT> factors(node_colors.size());
@@ -401,93 +438,49 @@ static void color_filter_task_multires(const Depsgraph &depsgraph,
 
   const MutableSpan<float4> new_colors = node_colors;
 
-  for (const int i : new_colors.index_range()) {
-    new_colors[i][3] = orig_colors[i][3];
-  }
+  if (mode == FilterType::Smooth) {
+    const int offset = node.offset();
+    clamp_factors(factors, -1.0f, 1.0f);
 
-  switch (mode) {
-    case FilterType::Fill: {
-      fill_filter(filter_fill_color, orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Hue: {
-      hue_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Saturation: {
-      saturation_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Value: {
-      value_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Red: {
-      component_filter(0, orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Green: {
-      component_filter(1, orig_colors, factors, new_colors);
+    Array<float4, bke::pbvh::MULTIRES_LEAF_LIMIT> average_colors(node_colors.size());
 
-      break;
-    }
-    case FilterType::Blue: {
-      component_filter(2, orig_colors, factors, new_colors);
+    smooth::neighbor_data_average_node_multires<float4>(
+        multires, base_topo, node, pbvh.offsets, global_colors, average_colors, hidden_verts);
 
-      break;
-    }
-    case FilterType::Brightness: {
-      brightness_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Contrast: {
-      contrast_filter(orig_colors, factors, new_colors);
-      break;
-    }
-    case FilterType::Smooth: {
-      const int offset = node.offset();
-      clamp_factors(factors, -1.0f, 1.0f);
-
-      Array<float4, bke::pbvh::MULTIRES_LEAF_LIMIT> average_colors(node_colors.size());
-
-      const int verts_count = node.verts().size();
-      const int edges_count = node.edges().size() * grid_size;
-      const int faces_count = node.faces().size() * grid_size * grid_size;
-      const IndexRange local_verts_range(0, verts_count);
-      const IndexRange local_edges_range(verts_count, edges_count);
-      const IndexRange local_faces_range(verts_count + edges_count, faces_count);
-
-      smooth::neighbor_data_average_node_multires<float4>(
-          multires, base_topo, node, pbvh.offsets, global_colors, average_colors, hidden_verts);
-
-      for (const int i : node_colors.index_range()) {
-        if (factors[i] < 0.0f) {
-          interp_v4_v4v4(average_colors[i], average_colors[i], node_colors[i], 0.5f);
-        }
-
-        bool copy_alpha = node_colors[i][3] == average_colors[i][3];
-
-        if (factors[i] < 0.0f) {
-          float4 delta_color;
-
-          /* Unsharp mask. */
-          delta_color = ss.filter_cache->pre_smoothed_color[offset + i] - average_colors[i];
-          new_colors[i] += delta_color * factors[i];
-        }
-        else {
-          blend_color_interpolate_float(
-              new_colors[i], node_colors[i], average_colors[i], factors[i]);
-        }
-
-        new_colors[i] = math::clamp(new_colors[i], 0.0f, 1.0f);
-
-        /* Prevent accumulated numeric error from corrupting alpha. */
-        if (copy_alpha) {
-          new_colors[i][3] = average_colors[i][3];
-        }
+    for (const int i : node_colors.index_range()) {
+      if (factors[i] < 0.0f) {
+        interp_v4_v4v4(average_colors[i], average_colors[i], node_colors[i], 0.5f);
       }
-      break;
+
+      bool copy_alpha = node_colors[i][3] == average_colors[i][3];
+
+      if (factors[i] < 0.0f) {
+        float4 delta_color;
+
+        /* Unsharp mask. */
+        delta_color = ss.filter_cache->pre_smoothed_color[offset + i] - average_colors[i];
+        new_colors[i] += delta_color * factors[i];
+      }
+      else {
+        blend_color_interpolate_float(
+            new_colors[i], node_colors[i], average_colors[i], factors[i]);
+      }
+
+      new_colors[i] = math::clamp(new_colors[i], 0.0f, 1.0f);
+
+      /* Prevent accumulated numeric error from corrupting alpha. */
+      if (copy_alpha) {
+        new_colors[i][3] = average_colors[i][3];
+      }
+      if (is_layer) {
+        const float alpha = new_colors[i][3];
+        new_colors[i] = float4(math::clamp(new_colors[i].xyz(), 0.0f, alpha), alpha);
+      }
     }
+  }
+  else {
+    apply_non_smooth_color_filter(
+        mode, filter_fill_color, is_layer, orig_colors, factors, new_colors);
   }
 }
 
@@ -501,12 +494,16 @@ static void sculpt_color_presmooth_init_mesh(const Mesh &mesh, Object &object)
   const Span<int> corner_verts = mesh.corner_verts();
   const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
   const bke::GAttributeReader color_attribute = active_color_attribute(mesh);
-  const GVArraySpan colors = *color_attribute;
 
   if (ss.filter_cache->pre_smoothed_color.is_empty()) {
     ss.filter_cache->pre_smoothed_color = Array<float4>(mesh.verts_num);
   }
   const MutableSpan<float4> pre_smoothed_color = ss.filter_cache->pre_smoothed_color;
+  if (!color_attribute) {
+    pre_smoothed_color.fill(float4(0.0f));
+    return;
+  }
+  const GVArraySpan colors = *color_attribute;
 
   node_mask.foreach_index(
       [&](const int i) {
@@ -550,13 +547,12 @@ static void sculpt_color_presmooth_init_mesh(const Mesh &mesh, Object &object)
   }
 }
 
-static void sculpt_color_presmooth_init_multires(Object &object)
+static void sculpt_color_presmooth_init_multires(Object &object, const Span<float4> all_colors)
 {
   SculptSession &ss = *object.runtime->sculpt_session;
   const Mesh &base_mesh = *id_cast<Mesh *>(object.data);
   const Multiresolution &multires = *base_mesh.multires;
   const bke::multiresolution::BaseTopology base_topo = multires.get_base_topology(base_mesh);
-  const int grid_size = multires.grid_size();
   const Span<bool> hidden_verts = multires.hidden_verts();
   bke::pbvh::Tree &pbvh = *bke::object::pbvh_get(object);
   MutableSpan<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
@@ -566,24 +562,16 @@ static void sculpt_color_presmooth_init_multires(Object &object)
     ss.filter_cache->pre_smoothed_color = Array<float4>(multires.verts_num());
   }
   const MutableSpan<float4> pre_smoothed_color = ss.filter_cache->pre_smoothed_color;
-  pre_smoothed_color.copy_from(multires.colors());
+  pre_smoothed_color.copy_from(all_colors);
 
   for ([[maybe_unused]] const int iteration : IndexRange(2)) {
     node_mask.foreach_index(
         [&](const int i) {
           const int offset = nodes[i].offset();
-          const Span<float4> colors = multires.colors().slice(
-              nodes[i].range(multires.grid_size()));
+          const IndexRange node_range = nodes[i].range(multires.grid_size());
 
           const bke::pbvh::MultiresNode &node = nodes[i];
-          const int verts_count = node.verts().size();
-          const int edges_count = node.edges().size() * grid_size;
-          const int faces_count = node.faces().size() * grid_size * grid_size;
-          const IndexRange local_verts_range(0, verts_count);
-          const IndexRange local_edges_range(verts_count, edges_count);
-          const IndexRange local_faces_range(verts_count + edges_count, faces_count);
-
-          Array<float4, bke::pbvh::MULTIRES_LEAF_LIMIT> averaged_colors(colors.size());
+          Array<float4, bke::pbvh::MULTIRES_LEAF_LIMIT> averaged_colors(node_range.size());
 
           smooth::neighbor_data_average_node_multires<float4>(multires,
                                                               base_topo,
@@ -593,9 +581,9 @@ static void sculpt_color_presmooth_init_multires(Object &object)
                                                               averaged_colors,
                                                               hidden_verts);
 
-          for (const int i : colors.index_range()) {
-            pre_smoothed_color[offset + i] = math::interpolate(
-                pre_smoothed_color[offset + i], averaged_colors[i], 0.5f);
+          for (const int k : node_range.index_range()) {
+            pre_smoothed_color[offset + k] = math::interpolate(
+                pre_smoothed_color[offset + k], averaged_colors[k], 0.5f);
           }
         },
         exec_mode::grain_size(1));
@@ -625,6 +613,7 @@ static void sculpt_color_filter_apply(bContext *C, wmOperator *op, Object &ob)
     ss.filter_cache->automasking->calc_cavity_factor(depsgraph, ob, node_mask);
   }
 
+  const bool is_layer = bke::sculpt_layer::active_layer(mesh) != nullptr;
   switch (pbvh.type()) {
     case bke::pbvh::Type::Mesh: {
       if (presmooth) {
@@ -649,6 +638,7 @@ static void sculpt_color_filter_apply(bContext *C, wmOperator *op, Object &ob)
                                    mode,
                                    filter_strength,
                                    fill_color,
+                                   is_layer,
                                    nodes[i],
                                    tls,
                                    color_attribute);
@@ -660,17 +650,30 @@ static void sculpt_color_filter_apply(bContext *C, wmOperator *op, Object &ob)
     case bke::pbvh::Type::Multires: {
       Multiresolution &multires = *mesh.multires;
       const bke::multiresolution::BaseTopology base_topo = multires.get_base_topology(mesh);
-      multires.ensure_colors();
+      const MutableSpan<float4> target_colors =
+          is_layer ? bke::sculpt_layer::active_layer_colors_for_write(mesh) :
+                     multires.ensure_colors(mesh);
       if (presmooth) {
-        sculpt_color_presmooth_init_multires(ob);
+        sculpt_color_presmooth_init_multires(ob, target_colors);
       }
       MutableSpan<bke::pbvh::MultiresNode> nodes = pbvh.nodes<bke::pbvh::MultiresNode>();
       node_mask.foreach_index(
           [&](const int i) {
-            color_filter_task_multires(
-                depsgraph, ob, multires, base_topo, mode, filter_strength, fill_color, nodes[i]);
+            color_filter_task_multires(depsgraph,
+                                       ob,
+                                       multires,
+                                       base_topo,
+                                       mode,
+                                       filter_strength,
+                                       fill_color,
+                                       is_layer,
+                                       nodes[i],
+                                       target_colors);
           },
           exec_mode::grain_size(1));
+      if (is_layer) {
+        multires.runtime->tag_curr_attr(bke::sculpt_layer::active_layer_color_attr_name(mesh));
+      }
       break;
     }
     case bke::pbvh::Type::Grids:
@@ -771,7 +774,8 @@ static int sculpt_color_filter_init(bContext *C, wmOperator *op)
   }
 
   /* Disable for multires and dyntopo for now */
-  if (!color_supported_check(scene, ob, op->reports)) {
+  if (!color_supported_check(scene, ob, op->reports) || !sculpt_layer_check(ob, op->reports, true))
+  {
     return OPERATOR_CANCELLED;
   }
 

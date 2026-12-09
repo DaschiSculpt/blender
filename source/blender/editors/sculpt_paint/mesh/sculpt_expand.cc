@@ -2376,12 +2376,17 @@ static void original_state_store(Object &ob, Cache &expand_cache)
     const Span<int> corner_verts = mesh.corner_verts();
     const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
     const bke::GAttributeReader color_attribute = color::active_color_attribute(mesh);
-    const GVArraySpan colors = *color_attribute;
 
     expand_cache.original_colors = Array<float4>(totvert);
-    for (int i = 0; i < totvert; i++) {
-      expand_cache.original_colors[i] = color::color_vert_get(
-          faces, corner_verts, vert_to_face_map, colors, color_attribute.domain, i);
+    if (color_attribute) {
+      const GVArraySpan colors = *color_attribute;
+      for (int i = 0; i < totvert; i++) {
+        expand_cache.original_colors[i] = color::color_vert_get(
+            faces, corner_verts, vert_to_face_map, colors, color_attribute.domain, i);
+      }
+    }
+    else {
+      expand_cache.original_colors.fill(float4(0.0f));
     }
   }
 }
@@ -3424,6 +3429,12 @@ static wmOperatorStatus sculpt_expand_invoke(bContext *C, wmOperator *op, const 
   const bool needs_colors = ss.expand_cache->target == TargetType::Colors;
 
   if (needs_colors) {
+    if (!color_supported_check(*CTX_data_scene(C), ob, op->reports) ||
+        !sculpt_layer_check(ob, op->reports, true))
+    {
+      expand_cache_free(ss);
+      return OPERATOR_CANCELLED;
+    }
     /* CTX_data_ensure_evaluated_depsgraph should be used at the end to include the updates of
      * earlier steps modifying the data. */
     BKE_sculpt_color_layer_create_if_needed(&ob);

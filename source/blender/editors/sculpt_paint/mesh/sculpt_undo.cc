@@ -465,14 +465,15 @@ static void restore_position_mesh(Depsgraph &depsgraph,
       }
       else {
         for (const SculptLayer &layer : mesh.sculpt_layers_as_span()) {
-          if (!layer.is_visible || layer.opacity == 0.0f) {
+          const float weight = bke::sculpt_layer::effective_displacement_weight(layer);
+          if (weight == 0.0f) {
             continue;
           }
           const Span<float3> disp = bke::sculpt_layer::layer_displacements(mesh, layer.name);
           if (disp.is_empty()) {
             continue;
           }
-          visible_layers.append({disp, layer.opacity});
+          visible_layers.append({disp, weight});
         }
         sync_eval = true;
       }
@@ -484,14 +485,15 @@ static void restore_position_mesh(Depsgraph &depsgraph,
       }
       else if (eval_positions.data() != orig_positions.data()) {
         for (const SculptLayer &layer : mesh.sculpt_layers_as_span()) {
-          if (!layer.is_visible || layer.opacity == 0.0f) {
+          const float weight = bke::sculpt_layer::effective_displacement_weight(layer);
+          if (weight == 0.0f) {
             continue;
           }
           const Span<float3> disp = bke::sculpt_layer::layer_displacements(mesh, layer.name);
           if (disp.is_empty()) {
             continue;
           }
-          visible_layers.append({disp, layer.opacity});
+          visible_layers.append({disp, weight});
         }
         sync_eval = true;
       }
@@ -1640,6 +1642,9 @@ static void restore_list(bContext *C, Depsgraph *depsgraph, StepData &step_data)
               },
               exec_mode::grain_size(1));
           pbvh.tag_attribute_changed(changed_nodes, mesh.active_color_attribute);
+          if (bke::sculpt_layer::active_layer(mesh) != nullptr) {
+            pbvh.clear_layer_non_zero_nodes_cache();
+          }
           break;
         }
         case UndoMeshType::Multires: {
@@ -1648,7 +1653,11 @@ static void restore_list(bContext *C, Depsgraph *depsgraph, StepData &step_data)
           Multiresolution &multires = *mesh.multires;
           const int grid_size = multires.grid_size();
 
-          const MutableSpan<float4> colors = multires.ensure_colors();
+          const bool has_active_layer = bke::sculpt_layer::active_layer(mesh) != nullptr;
+          const MutableSpan<float4> colors = has_active_layer ?
+                                                 bke::sculpt_layer::active_layer_colors_for_write(
+                                                     mesh) :
+                                                 multires.ensure_colors(mesh);
 
           Array<int> changed_indices(step_data.nodes.size());
           for (const int i : step_data.nodes.index_range()) {
@@ -1670,6 +1679,10 @@ static void restore_list(bContext *C, Depsgraph *depsgraph, StepData &step_data)
           const IndexMask changed_nodes = IndexMask::from_indices(changed_indices.as_span(),
                                                                   memory);
 
+          if (has_active_layer) {
+            multires.runtime->tag_curr_attr(bke::sculpt_layer::active_layer_color_attr_name(mesh));
+            pbvh.clear_layer_non_zero_nodes_cache();
+          }
           pbvh.tag_attribute_changed(changed_nodes, mesh.active_color_attribute);
           break;
         }
@@ -1969,16 +1982,34 @@ static void store_mask_grids(const SubdivCCG &subdiv_ccg, Node &unode)
 static void store_color(const Mesh &mesh, const bke::pbvh::MeshNode &node, Node &unode)
 {
   PRF_scope(ProfileCategory::Editor);
+  const Span<int> verts = node.verts();
+  unode.col.reinitialize(verts.size());
+
+  if (const SculptLayer *active_layer = bke::sculpt_layer::active_layer(mesh)) {
+    const Span<float4> layer_colors = bke::sculpt_layer::layer_colors(mesh, active_layer->name);
+    if (layer_colors.is_empty()) {
+      unode.col.fill(float4(0.0f));
+    }
+    else {
+      for (const int i : verts.index_range()) {
+        unode.col[i] = layer_colors[verts[i]];
+      }
+    }
+    return;
+  }
+
   const OffsetIndices<int> faces = mesh.faces();
   const Span<int> corner_verts = mesh.corner_verts();
   const GroupedSpan<int> vert_to_face_map = mesh.vert_to_face_map();
   const bke::GAttributeReader color_attribute = color::active_color_attribute(mesh);
+  if (!color_attribute) {
+    unode.col.fill(float4(1.0f));
+    return;
+  }
   const GVArraySpan colors(*color_attribute);
 
   /* NOTE: even with loop colors we still store (derived)
    * vertex colors for original data lookup. */
-  const Span<int> verts = node.verts();
-  unode.col.reinitialize(verts.size());
   color::gather_colors_vert(
       faces, corner_verts, vert_to_face_map, colors, color_attribute.domain, verts, unode.col);
 
@@ -1993,15 +2024,28 @@ static void store_color(const Mesh &mesh, const bke::pbvh::MeshNode &node, Node 
   }
 }
 
-static void store_color_multires(const Multiresolution &multires,
+static void store_color_multires(const Mesh &base_mesh,
+                                 const Multiresolution &multires,
                                  const bke::pbvh::MultiresNode &node,
                                  Node &unode)
 {
   const IndexRange node_range = node.range(multires.grid_size());
   unode.col.reinitialize(node_range.size());
 
+  if (const SculptLayer *active_layer = bke::sculpt_layer::active_layer(base_mesh)) {
+    const Span<float4> layer_colors = bke::sculpt_layer::layer_colors(base_mesh,
+                                                                      active_layer->name);
+    if (layer_colors.is_empty()) {
+      unode.col.fill(float4(0.0f));
+    }
+    else {
+      unode.col.as_mutable_span().copy_from(layer_colors.slice(node_range));
+    }
+    return;
+  }
+
   if (multires.colors().is_empty()) {
-    unode.col.fill(float4(1.0f));
+    unode.col.fill(bke::sculpt_layer::base_color_single(base_mesh).value_or(float4(1.0f)));
   }
   else {
     const Span<float4> colors = multires.colors().slice(node_range);
@@ -2217,7 +2261,7 @@ static void fill_node_data_multires(const Object &object,
       break;
     }
     case Type::Color: {
-      store_color_multires(multires, node, unode);
+      store_color_multires(base_mesh, multires, node, unode);
       break;
     }
     case Type::DyntopoBegin:
@@ -2814,6 +2858,7 @@ static void step_encode_init(bContext * /*C*/, UndoStep *us_p)
   new (&us->face_diffs) Vector<storage_undo::AttributeDiff>();
   new (&us->layers_before) storage_undo::LayerSnapshot();
   new (&us->layers_after) storage_undo::LayerSnapshot();
+  new (&us->color_backup) storage_undo::BaseColorBackup();
 }
 
 static bool step_encode(bContext * /*C*/, Main *bmain, UndoStep *us_p)

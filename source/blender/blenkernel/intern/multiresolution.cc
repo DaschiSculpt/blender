@@ -873,19 +873,20 @@ Span<float3> MultiresolutionRuntime::normals() const
 
 struct VisibleLayer {
   Span<float3> displacements;
-  float opacity;
+  float weight;
 };
 
 static Vector<VisibleLayer> visible_layers_for_eval(const Mesh &base_mesh)
 {
   Vector<VisibleLayer> layers;
   for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
-    if (!layer.is_visible || layer.opacity == 0.0f) {
+    const float weight = bke::sculpt_layer::effective_displacement_weight(layer);
+    if (weight == 0.0f) {
       continue;
     }
     Span<float3> displacements = bke::sculpt_layer::layer_displacements(base_mesh, layer.name);
     if (!displacements.is_empty()) {
-      layers.append({displacements, layer.opacity});
+      layers.append({displacements, weight});
     }
   }
   return layers;
@@ -900,17 +901,17 @@ static void eval_positions_range(const Span<VisibleLayer> layers,
   out_positions.copy_from(base_positions.slice(range));
 
   for (const VisibleLayer &layer : layers) {
-    const float opacity = layer.opacity;
+    const float weight = layer.weight;
     Span<float3> displacements = layer.displacements.slice(range);
 
-    if (opacity == 1.0f) {
+    if (weight == 1.0f) {
       for (int j = 0; j < range.size(); j++) {
         out_positions[j] += displacements[j];
       }
     }
     else {
       for (int j = 0; j < range.size(); j++) {
-        out_positions[j] += displacements[j] * opacity;
+        out_positions[j] += displacements[j] * weight;
       }
     }
   }
@@ -943,8 +944,12 @@ void MultiresolutionRuntime::rebuild(const Mesh &base_mesh, const OffsetsSpan of
   const int faces_per_corner = multires.faces_per_corner();
   const int verts_num = multires.verts_num();
 
-  if (base_mesh.sculpt_layers_len > 0) {
+  this->layers_active = base_mesh.sculpt_layers_len > 0;
+  if (this->layers_active) {
     calc_eval_positions(base_mesh, multires.base_positions());
+  }
+  else {
+    eval_positions_.clear_and_shrink();
   }
 
   const int curr_base_lvl = multires.base_level(multires.curr_level);
@@ -1050,7 +1055,7 @@ void MultiresolutionRuntime::tag_curr_attr(const StringRef name)
   else if (name == "Color") {
     curr_colors_dirty = true;
   }
-  else if (name.startswith(".sculpt_layer_")) {
+  else if (name.startswith(".sculpt_layer_") || name.startswith(".sculpt_color_layer_")) {
     if (curr_all_layers_dirty) {
       return;
     }
@@ -1530,7 +1535,7 @@ void calc_top_eval_positions(const Mesh &base_mesh,
   for (const SculptLayer &layer : base_mesh.sculpt_layers_as_span()) {
     bke::sculpt_layer::apply_displacement(
         bke::sculpt_layer::layer_top_displacements(base_mesh, layer.name),
-        bke::sculpt_layer::effective_layer_weight(layer),
+        bke::sculpt_layer::effective_displacement_weight(layer),
         r_eval_positions);
   }
 }
@@ -1581,7 +1586,8 @@ void apply_mask_propagation(const Span<float> old_masks,
 
 bool calc_color_propagation_rgb(const Span<float4> old_colors,
                                 const Span<float4> new_colors,
-                                const MutableSpan<float4> r_rgb_packed)
+                                const MutableSpan<float4> r_rgb_packed,
+                                const bool premultiplied)
 {
   BLI_assert(old_colors.size() == new_colors.size());
   BLI_assert(old_colors.size() == r_rgb_packed.size());
@@ -1595,13 +1601,15 @@ bool calc_color_propagation_rgb(const Span<float4> old_colors,
         for (const int i : range) {
           const float4 old_color = old_colors[i];
           const float4 new_color = new_colors[i];
+          const bool alpha_diff = math::abs(new_color.w - old_color.w) > EPS;
           if (old_color.w != new_color.w) {
             alpha_changed = true;
           }
 
           const float3 new_rgb = new_color.xyz();
           const float3 diff = new_rgb - old_color.xyz();
-          r_rgb_packed[i] = !math::is_zero(diff, EPS) ? float4(new_rgb, 1.0f) : float4(diff, 0.0f);
+          const bool rgb_changed = !math::is_zero(diff, EPS) || (premultiplied && alpha_diff);
+          r_rgb_packed[i] = rgb_changed ? float4(new_rgb, 1.0f) : float4(diff, 0.0f);
         }
         return alpha_changed;
       },
@@ -1628,7 +1636,8 @@ void calc_color_propagation_alpha(const Span<float4> old_colors,
 void apply_color_propagation_range(const Span<float4> old_colors,
                                    const Span<float4> rgb_packed,
                                    const Span<float2> alpha_packed,
-                                   const MutableSpan<float4> r_new_colors)
+                                   const MutableSpan<float4> r_new_colors,
+                                   const bool premultiplied)
 {
   BLI_assert(old_colors.size() == rgb_packed.size());
   BLI_assert(old_colors.size() == r_new_colors.size());
@@ -1640,14 +1649,16 @@ void apply_color_propagation_range(const Span<float4> old_colors,
     const float4 rgb = rgb_packed[i];
     const float inv_alpha_rgb = 1.0f - math::clamp(rgb.w, 0.0f, 1.0f);
 
-    float out_alpha = old_color.w;
+    float out_alpha = math::clamp(old_color.w, 0.0f, 1.0f);
     if (has_alpha) {
       const float2 a = alpha_packed[i];
       const float inv_alpha_w = 1.0f - math::clamp(a.y, 0.0f, 1.0f);
       out_alpha = math::clamp(inv_alpha_w * old_color.w + a.x, 0.0f, 1.0f);
     }
 
-    const float3 out_rgb = math::clamp(inv_alpha_rgb * old_color.xyz() + rgb.xyz(), 0.0f, 1.0f);
+    const float3 max_rgb = premultiplied ? float3(out_alpha) : float3(1.0f);
+    const float3 out_rgb = math::clamp(
+        inv_alpha_rgb * old_color.xyz() + rgb.xyz(), float3(0.0f), max_rgb);
     r_new_colors[i] = float4(out_rgb, out_alpha);
   }
 }
@@ -1655,7 +1666,8 @@ void apply_color_propagation_range(const Span<float4> old_colors,
 void apply_color_propagation(const Span<float4> old_colors,
                              const Span<float4> rgb_packed,
                              const Span<float2> alpha_packed,
-                             const MutableSpan<float4> r_new_colors)
+                             const MutableSpan<float4> r_new_colors,
+                             const bool premultiplied)
 {
   BLI_assert(old_colors.size() == rgb_packed.size());
   BLI_assert(old_colors.size() == r_new_colors.size());
@@ -1666,7 +1678,8 @@ void apply_color_propagation(const Span<float4> old_colors,
     apply_color_propagation_range(old_colors.slice(range),
                                   rgb_packed.slice(range),
                                   has_alpha ? alpha_packed.slice(range) : Span<float2>(),
-                                  r_new_colors.slice(range));
+                                  r_new_colors.slice(range),
+                                  premultiplied);
   });
 }
 
@@ -2177,10 +2190,12 @@ MutableSpan<float> Multiresolution::ensure_masks()
   return this->masks_for_write();
 }
 
-MutableSpan<float4> Multiresolution::ensure_colors()
+MutableSpan<float4> Multiresolution::ensure_colors(const Mesh &base_mesh)
 {
   if (this->colors().is_empty()) {
-    this->colors_for_write().fill(float4(1.0f));
+    const float4 fill_color = bke::sculpt_layer::base_color_single(base_mesh).value_or(
+        float4(1.0f));
+    this->colors_for_write().fill(fill_color);
   }
   return this->colors_for_write();
 }
@@ -4635,6 +4650,24 @@ static Array<float3> gather_old_base_positions(const Span<float3> top_positions,
   return old_base;
 }
 
+static void set_single_point_color_attr(Mesh &eval_mesh,
+                                        const StringRef name,
+                                        const float4 &single_color)
+{
+  const ColorGeometry4f single_geom(
+      single_color.x, single_color.y, single_color.z, single_color.w);
+  const CPPType &cpp_type = CPPType::get<ColorGeometry4f>();
+  const GPointer value(cpp_type, &single_geom);
+  bke::GList data(cpp_type, bke::GList::SingleData::ForValue(value), eval_mesh.verts_num);
+  if (bke::Attribute *attr = eval_mesh.attribute_storage.wrap().lookup(name)) {
+    attr->assign_data(std::move(data));
+  }
+  else {
+    eval_mesh.attribute_storage.wrap().add(
+        std::string(name), bke::AttrDomain::Point, std::move(data));
+  }
+}
+
 Mesh *Multiresolution::eval_to_mesh(const Mesh &mesh, const int target_lvl)
 {
   const Multiresolution &multires = *mesh.multires;
@@ -4689,7 +4722,7 @@ Mesh *Multiresolution::eval_to_mesh(const Mesh &mesh, const int target_lvl)
                                                        const Span<T> base_attr = {},
                                                        const bool subdivide_linear = false,
                                                        const bool clamp_delta = false) {
-    if (base_attr.is_empty()) {
+    if (base_attr.is_empty() && top_attr.is_empty()) {
       return;
     }
     MutableSpan<T> out = get_output();
@@ -4717,7 +4750,7 @@ Mesh *Multiresolution::eval_to_mesh(const Mesh &mesh, const int target_lvl)
     eval_top_to_out(top_attr, out);
 
     const Span<int> top_vert_offsets = top_offsets.verts;
-    if (!base_attr_dirty<T>(base_attr, top_attr, top_vert_offsets)) {
+    if (base_attr.is_empty() || !base_attr_dirty<T>(base_attr, top_attr, top_vert_offsets)) {
       return;
     }
 
@@ -4929,55 +4962,82 @@ Mesh *Multiresolution::eval_to_mesh(const Mesh &mesh, const int target_lvl)
     }
   }
 
+  auto eval_color_attr = [&](const Span<float4> top_colors,
+                             auto &&get_out,
+                             const Span<float4> base_colors,
+                             const bool premultiplied) {
+    if (base_colors.is_empty() && top_colors.is_empty()) {
+      return;
+    }
+    if (top_colors.is_empty()) {
+      eval_attr(top_colors, get_out, base_colors, false, true);
+      if (premultiplied) {
+        bke::sculpt_layer::clamp_premultiplied_colors(get_out());
+      }
+      return;
+    }
+
+    MutableSpan<float4> out = get_out();
+    eval_top_to_out(top_colors, out);
+
+    const Span<int> top_vert_offsets = top_offsets.verts;
+    if (!base_colors.is_empty() &&
+        base_attr_dirty<float4>(base_colors, top_colors, top_vert_offsets))
+    {
+      Array<float4> old_base(base_colors.size());
+      Multiresolution::downsample_to_base<float4>(
+          top_vert_offsets, top_colors, old_base.as_mutable_span());
+
+      Array<float4> base_rgb_packed(base_colors.size());
+      const bool alpha_changed = bke::multiresolution::calc_color_propagation_rgb(
+          old_base.as_span(), base_colors, base_rgb_packed.as_mutable_span(), premultiplied);
+
+      Array<float4> target_rgb_packed(out.size());
+      subdivide_to_out(base_rgb_packed.as_span(), target_rgb_packed.as_mutable_span());
+      base_rgb_packed = {};
+
+      Array<float2> target_alpha_packed;
+      if (alpha_changed) {
+        Array<float2> base_alpha_packed(base_colors.size());
+        bke::multiresolution::calc_color_propagation_alpha(
+            old_base.as_span(), base_colors, base_alpha_packed.as_mutable_span());
+        target_alpha_packed.reinitialize(out.size());
+        subdivide_to_out(base_alpha_packed.as_span(), target_alpha_packed.as_mutable_span());
+      }
+      old_base = {};
+
+      bke::multiresolution::apply_color_propagation(out.as_span(),
+                                                    target_rgb_packed.as_span(),
+                                                    target_alpha_packed.as_span(),
+                                                    out,
+                                                    premultiplied);
+    }
+  };
+
   if (!StringRef(mesh.active_color_attribute).is_empty()) {
-    const VArraySpan<ColorGeometry4f> base_colors_attr = *base_attributes.lookup<ColorGeometry4f>(
-        mesh.active_color_attribute, bke::AttrDomain::Point);
-    const Span<float4> base_colors = base_colors_attr.cast<float4>();
-    if (!base_colors.is_empty()) {
-      const Span<float4> top_colors = multires.top_colors();
-      auto get_out = [&]() {
-        return bke::get_mutable_attribute<ColorGeometry4f>(eval_mesh.attribute_storage.wrap(),
-                                                           bke::AttrDomain::Point,
-                                                           mesh.active_color_attribute,
-                                                           eval_mesh.verts_num)
-            .cast<float4>();
-      };
-
-      if (top_colors.is_empty()) {
-        eval_attr(top_colors, get_out, base_colors, false, true);
-      }
-      else {
-        MutableSpan<float4> out = get_out();
-        eval_top_to_out(top_colors, out);
-
-        const Span<int> top_vert_offsets = top_offsets.verts;
-        if (base_attr_dirty<float4>(base_colors, top_colors, top_vert_offsets)) {
-          Array<float4> old_base(base_colors.size());
-          Multiresolution::downsample_to_base<float4>(
-              top_vert_offsets, top_colors, old_base.as_mutable_span());
-
-          Array<float4> base_rgb_packed(base_colors.size());
-          const bool alpha_changed = bke::multiresolution::calc_color_propagation_rgb(
-              old_base.as_span(), base_colors, base_rgb_packed.as_mutable_span());
-
-          Array<float4> target_rgb_packed(out.size());
-          subdivide_to_out(base_rgb_packed.as_span(), target_rgb_packed.as_mutable_span());
-          base_rgb_packed = {};
-
-          Array<float2> target_alpha_packed;
-          if (alpha_changed) {
-            Array<float2> base_alpha_packed(base_colors.size());
-            bke::multiresolution::calc_color_propagation_alpha(
-                old_base.as_span(), base_colors, base_alpha_packed.as_mutable_span());
-            target_alpha_packed.reinitialize(out.size());
-            subdivide_to_out(base_alpha_packed.as_span(), target_alpha_packed.as_mutable_span());
-          }
-          old_base = {};
-
-          bke::multiresolution::apply_color_propagation(
-              out.as_span(), target_rgb_packed.as_span(), target_alpha_packed.as_span(), out);
-        }
-      }
+    const Span<float4> top_colors = multires.top_colors();
+    if (const std::optional<float4> single_color = top_colors.is_empty() ?
+                                                       bke::sculpt_layer::base_color_single(mesh) :
+                                                       std::nullopt)
+    {
+      set_single_point_color_attr(eval_mesh, mesh.active_color_attribute, *single_color);
+    }
+    else {
+      const VArraySpan<ColorGeometry4f> base_colors_attr =
+          *base_attributes.lookup<ColorGeometry4f>(mesh.active_color_attribute,
+                                                   bke::AttrDomain::Point);
+      const Span<float4> base_colors = base_colors_attr.cast<float4>();
+      eval_color_attr(
+          top_colors,
+          [&]() {
+            return bke::get_mutable_attribute<ColorGeometry4f>(eval_mesh.attribute_storage.wrap(),
+                                                               bke::AttrDomain::Point,
+                                                               mesh.active_color_attribute,
+                                                               eval_mesh.verts_num)
+                .cast<float4>();
+          },
+          base_colors,
+          false);
     }
   }
 
@@ -4994,6 +5054,21 @@ Mesh *Multiresolution::eval_to_mesh(const Mesh &mesh, const int target_lvl)
         top_displacements,
         [&]() { return bke::sculpt_layer::layer_displacements_for_write(eval_mesh, layer.name); },
         base_displacements);
+
+    const Span<float4> top_layer_colors = bke::sculpt_layer::layer_top_colors(mesh, layer.name);
+    const std::string color_attr_name = bke::sculpt_layer::color_attr_name_from_layer_name(
+        layer.name);
+    const Span<float4> base_layer_colors =
+        bke::get_span_attribute<ColorGeometry4f>(
+            mesh.attribute_storage.wrap(), bke::AttrDomain::Point, color_attr_name, mesh.verts_num)
+            .value_or(Span<ColorGeometry4f>())
+            .cast<float4>();
+
+    eval_color_attr(
+        top_layer_colors,
+        [&]() { return bke::sculpt_layer::layer_colors_for_write(eval_mesh, layer.name); },
+        base_layer_colors,
+        true);
   }
 
   eval_face_attributes_outside_sculpt(mesh, eval_mesh, target_lvl);
@@ -5063,18 +5138,28 @@ Mesh *Multiresolution::eval_to_mesh_in_sculpt(const Mesh &mesh, const int target
   });
 
   if (!StringRef(mesh.active_color_attribute).is_empty()) {
-    copy_vertex_attr(multires.colors(), [&]() {
-      return bke::get_mutable_attribute<ColorGeometry4f>(eval_mesh.attribute_storage.wrap(),
-                                                         bke::AttrDomain::Point,
-                                                         mesh.active_color_attribute,
-                                                         eval_mesh.verts_num)
-          .cast<float4>();
-    });
+    const Span<float4> curr_colors = multires.colors();
+    if (!curr_colors.is_empty()) {
+      copy_vertex_attr(curr_colors, [&]() {
+        return bke::get_mutable_attribute<ColorGeometry4f>(eval_mesh.attribute_storage.wrap(),
+                                                           bke::AttrDomain::Point,
+                                                           mesh.active_color_attribute,
+                                                           eval_mesh.verts_num)
+            .cast<float4>();
+      });
+    }
+    else if (const std::optional<float4> single_color = bke::sculpt_layer::base_color_single(mesh))
+    {
+      set_single_point_color_attr(eval_mesh, mesh.active_color_attribute, *single_color);
+    }
   }
 
   for (const SculptLayer &layer : mesh.sculpt_layers_as_span()) {
     copy_vertex_attr(bke::sculpt_layer::layer_displacements(mesh, layer.name), [&]() {
       return bke::sculpt_layer::layer_displacements_for_write(eval_mesh, layer.name);
+    });
+    copy_vertex_attr(bke::sculpt_layer::layer_colors(mesh, layer.name), [&]() {
+      return bke::sculpt_layer::layer_colors_for_write(eval_mesh, layer.name);
     });
   }
 

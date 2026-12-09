@@ -30,6 +30,7 @@
 #include "BKE_multiresolution.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
+#include "BKE_sculpt_layer.hh"
 #include "BKE_subdiv_ccg.hh"
 #include "BKE_subdiv_eval.hh"
 
@@ -1494,6 +1495,120 @@ BLI_NOINLINE static void update_face_sets_mesh(const Object &object,
       });
 }
 
+static float4 decode_color_attr_value(const ColorGeometry4f &color)
+{
+  return float4(color.r, color.g, color.b, color.a);
+}
+
+static float4 decode_color_attr_value(const ColorGeometry4b &color)
+{
+  float3 rgb = {BLI_color_from_srgb_table[color.r],
+                BLI_color_from_srgb_table[color.g],
+                BLI_color_from_srgb_table[color.b]};
+  IMB_colormanagement_rec709_to_scene_linear(rgb, rgb);
+  return float4(rgb[0], rgb[1], rgb[2], float(color.a) * (1.0f / 255.0f));
+}
+
+template<typename ColorT>
+BLI_NOINLINE static void update_color_layers_mesh(
+    const OffsetIndices<int> faces,
+    const Span<int> corner_verts,
+    const Span<bke::pbvh::MeshNode> nodes,
+    const bke::GAttributeReader &attr,
+    const GPUVertFormat &format,
+    const Buffer &vbo,
+    const int vert_len,
+    const IndexMask &node_mask,
+    const Span<bke::sculpt_layer::ColorLayerEvalInput> layers,
+    DrawCacheImpl::AttributeData &attr_vbo)
+{
+  using Converter = AttributeConverter<ColorT>;
+  using VBOType = typename Converter::VBOType;
+
+  const bool is_single = attr.varray.is_single();
+  const VArray<ColorT> varray = attr.varray.typed<ColorT>();
+  float4 single_base_premult(0.0f);
+  std::optional<VArraySpan<ColorT>> base_span;
+  if (is_single) {
+    single_base_premult = bke::sculpt_layer::premultiply_color(
+        decode_color_attr_value(varray.get_internal_single()));
+  }
+  else {
+    base_span.emplace(varray);
+  }
+
+  stream_vbo_update(
+      attr_vbo,
+      format,
+      vbo,
+      vert_len,
+      node_mask,
+      [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+        VBOType *dst_data = reinterpret_cast<VBOType *>(dst);
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            const Span<int> face_indices = nodes[node_index].faces();
+            const int node_corners_num = vbo.sizes[node_index];
+
+            Array<int, bke::pbvh::MESH_LEAF_LIMIT * 4> node_verts(node_corners_num);
+            int vert_offset = 0;
+            for (const int face : face_indices) {
+              const Span<int> face_verts = corner_verts.slice(faces[face]);
+              node_verts.as_mutable_span()
+                  .slice(vert_offset, face_verts.size())
+                  .copy_from(face_verts);
+              vert_offset += face_verts.size();
+            }
+            BLI_assert(vert_offset == node_corners_num);
+
+            Array<float4, bke::pbvh::MESH_LEAF_LIMIT * 4> work_colors(node_corners_num);
+
+            if (is_single) {
+              work_colors.fill(single_base_premult);
+            }
+            else if (attr.domain == bke::AttrDomain::Point) {
+              const Span<ColorT> src = *base_span;
+              for (const int k : node_verts.index_range()) {
+                work_colors[k] = decode_color_attr_value(src[node_verts[k]]);
+              }
+              bke::sculpt_layer::premultiply_colors(work_colors);
+            }
+            else {
+              BLI_assert(attr.domain == bke::AttrDomain::Corner);
+              const Span<ColorT> src = *base_span;
+              int dst_idx = 0;
+              for (const int face : face_indices) {
+                for (const int corner : faces[face]) {
+                  work_colors[dst_idx++] = decode_color_attr_value(src[corner]);
+                }
+              }
+              bke::sculpt_layer::premultiply_colors(work_colors);
+            }
+
+            bke::sculpt_layer::composite_color_layers(work_colors, node_verts.as_span(), layers);
+            bke::sculpt_layer::unpremultiply_and_clamp_colors(work_colors);
+
+            if constexpr (std::is_same_v<ColorT, ColorGeometry4f>) {
+              MutableSpan<float4>(reinterpret_cast<float4 *>(dst_data + batch_offsets[i]),
+                                  node_corners_num)
+                  .copy_from(work_colors);
+            }
+            else {
+              MutableSpan<ushort4> node_dst(dst_data + batch_offsets[i], node_corners_num);
+              for (const int k : work_colors.index_range()) {
+                const float4 &color = work_colors[k];
+                node_dst[k] = {unit_float_to_ushort_clamp(color.x),
+                               unit_float_to_ushort_clamp(color.y),
+                               unit_float_to_ushort_clamp(color.z),
+                               unit_float_to_ushort_clamp(color.w)};
+              }
+            }
+          }
+        });
+      });
+}
+
 BLI_NOINLINE static void update_generic_attribute_mesh(const Object &object,
                                                        const OrigMeshData &orig_mesh_data,
                                                        const Buffer &vbo,
@@ -1515,9 +1630,67 @@ BLI_NOINLINE static void update_generic_attribute_mesh(const Object &object,
   }
   const bke::AttrType data_type = bke::cpp_type_to_attribute_type(attr.varray.type());
   const GPUVertFormat format = attribute_format(orig_mesh_data, name, data_type);
+
+  const Mesh &orig_mesh = *id_cast<const Mesh *>(DEG_get_original(&object)->data);
+  if (name == orig_mesh_data.active_color &&
+      ELEM(data_type, bke::AttrType::ColorFloat, bke::AttrType::ColorByte) &&
+      ELEM(attr.domain, bke::AttrDomain::Point, bke::AttrDomain::Corner))
+  {
+    const Vector<bke::sculpt_layer::ColorLayerEvalInput> layers =
+        bke::sculpt_layer::gather_visible_color_layers(orig_mesh);
+    if (!layers.is_empty()) {
+      if (data_type == bke::AttrType::ColorFloat) {
+        update_color_layers_mesh<ColorGeometry4f>(faces,
+                                                  corner_verts,
+                                                  nodes,
+                                                  attr,
+                                                  format,
+                                                  vbo,
+                                                  vert_len,
+                                                  node_mask,
+                                                  layers.as_span(),
+                                                  attr_vbo);
+      }
+      else {
+        update_color_layers_mesh<ColorGeometry4b>(faces,
+                                                  corner_verts,
+                                                  nodes,
+                                                  attr,
+                                                  format,
+                                                  vbo,
+                                                  vert_len,
+                                                  node_mask,
+                                                  layers.as_span(),
+                                                  attr_vbo);
+      }
+      return;
+    }
+  }
+
   bke::attribute_math::to_static_type(attr.varray.type(), [&]<typename T>() {
     if constexpr (!std::is_void_v<typename AttributeConverter<T>::VBOType>) {
       using VBOType = typename AttributeConverter<T>::VBOType;
+      if (attr.varray.is_single()) {
+        const VBOType single_val = AttributeConverter<T>::convert(
+            attr.varray.typed<T>().get_internal_single());
+        stream_vbo_update(
+            attr_vbo,
+            format,
+            vbo,
+            vert_len,
+            node_mask,
+            [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
+              VBOType *dst_data = reinterpret_cast<VBOType *>(dst);
+              threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+                for (const int i : range) {
+                  const int node_index = batch_nodes[i];
+                  std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], single_val);
+                }
+              });
+            });
+        return;
+      }
+
       const VArraySpan<T> src = attr.varray.typed<T>();
       stream_vbo_update(
           attr_vbo,
@@ -1795,6 +1968,16 @@ static void update_colors_multires(const Object &object,
   const GPUVertFormat format = attribute_format(
       orig_mesh_data, base_mesh.active_color_attribute, bke::AttrType::ColorFloat);
 
+  Vector<bke::sculpt_layer::ColorLayerEvalInput> layers;
+  if (!view.is_coarse) {
+    layers = bke::sculpt_layer::gather_visible_color_layers(base_mesh);
+  }
+
+  const float4 single_base_color = view.colors.is_empty() ?
+                                       bke::sculpt_layer::base_color_single(base_mesh).value_or(
+                                           float4(1.0f)) :
+                                       float4(1.0f);
+
   stream_vbo_update(
       attr_vbo,
       format,
@@ -1803,28 +1986,71 @@ static void update_colors_multires(const Object &object,
       node_mask,
       [&](const Span<int> batch_nodes, const Span<int64_t> batch_offsets, uchar *dst) {
         float4 *dst_data = reinterpret_cast<float4 *>(dst);
-        if (view.colors.is_empty()) {
-          threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
-            for (const int i : range) {
-              const int node_index = batch_nodes[i];
-              std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], float4(1.0f));
-            }
-          });
+        if (layers.is_empty()) {
+          if (view.colors.is_empty()) {
+            threading::parallel_for(batch_nodes.index_range(), 64, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                std::fill_n(dst_data + batch_offsets[i], vbo.sizes[node_index], single_base_color);
+              }
+            });
+          }
+          else {
+            threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+              for (const int i : range) {
+                const int node_index = batch_nodes[i];
+                extract_data_vert_multires<float4>(
+                    view.faces_per_corner,
+                    view.corner_verts,
+                    view.base_topo,
+                    view.colors,
+                    nodes[node_index],
+                    MutableSpan<float4>(dst_data + batch_offsets[i], vbo.sizes[node_index]));
+              }
+            });
+          }
+          return;
         }
-        else {
-          threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
-            for (const int i : range) {
-              const int node_index = batch_nodes[i];
-              extract_data_vert_multires<float4>(
-                  view.faces_per_corner,
-                  view.corner_verts,
-                  view.base_topo,
-                  view.colors,
-                  nodes[node_index],
-                  MutableSpan<float4>(dst_data + batch_offsets[i], vbo.sizes[node_index]));
+
+        const float4 single_base_premult = bke::sculpt_layer::premultiply_color(single_base_color);
+        const OffsetIndices<int> base_faces = view.base_topo.faces;
+        threading::parallel_for(batch_nodes.index_range(), 1, [&](const IndexRange range) {
+          for (const int i : range) {
+            const int node_index = batch_nodes[i];
+            const int node_corners_num = vbo.sizes[node_index];
+            Array<int, bke::pbvh::MULTIRES_LEAF_LIMIT * 4> node_verts(node_corners_num);
+            int vert_offset = 0;
+            for (const int face_idx : nodes[node_index].faces()) {
+              const IndexRange face_range = base_faces[face_idx];
+              const int first_subface_idx = face_range.start() * view.faces_per_corner;
+              const int subfaces_num = face_range.size() * view.faces_per_corner;
+              const Span<int> subface_verts = view.corner_verts.slice(first_subface_idx * 4,
+                                                                      subfaces_num * 4);
+              node_verts.as_mutable_span()
+                  .slice(vert_offset, subface_verts.size())
+                  .copy_from(subface_verts);
+              vert_offset += subface_verts.size();
             }
-          });
-        }
+            BLI_assert(vert_offset == node_corners_num);
+
+            Array<float4, bke::pbvh::MULTIRES_LEAF_LIMIT * 4> work_colors(node_corners_num);
+            if (view.colors.is_empty()) {
+              work_colors.fill(single_base_premult);
+            }
+            else {
+              for (const int k : node_verts.index_range()) {
+                work_colors[k] = view.colors[node_verts[k]];
+              }
+              bke::sculpt_layer::premultiply_colors(work_colors);
+            }
+            bke::sculpt_layer::composite_color_layers(
+                work_colors, node_verts.as_span(), layers.as_span());
+            bke::sculpt_layer::unpremultiply_and_clamp_colors(work_colors);
+
+            MutableSpan<float4>(dst_data + batch_offsets[i], node_corners_num)
+                .copy_from(work_colors);
+          }
+        });
       });
 }
 

@@ -11,6 +11,7 @@
 
 #include "BKE_multiresolution.hh"
 #include "BKE_paint_bvh.hh"
+#include "BKE_sculpt_layer.hh"
 
 #include "BLI_array_utils.hh"
 #include "BLI_assert.hh"
@@ -361,14 +362,81 @@ static void sync_hidden_faces(MultiresCoarseView &view,
   }
 }
 
+static void composite_coarse_color_range(const Span<float4> fine_base_colors,
+                                         const float4 &single_base_premult,
+                                         const Span<int> fine_map,
+                                         const Span<sculpt_layer::ColorLayerEvalInput> layers,
+                                         const MutableSpan<float4> dst)
+{
+  if (fine_base_colors.is_empty()) {
+    dst.fill(single_base_premult);
+  }
+  else {
+    for (const int i : dst.index_range()) {
+      dst[i] = fine_base_colors[fine_map[i]];
+    }
+    sculpt_layer::premultiply_colors(dst);
+  }
+  sculpt_layer::composite_color_layers(dst, fine_map, layers);
+  sculpt_layer::unpremultiply_and_clamp_colors(dst);
+}
+
 static void sync_colors(MultiresCoarseView &view,
                         const Mesh &base_mesh,
                         const Multiresolution &multires,
                         const BitVector<> &dirty_colors)
 {
+  const Span<float4> fine_colors = multires.colors();
+  const Vector<sculpt_layer::ColorLayerEvalInput> layers =
+      sculpt_layer::gather_visible_color_layers(base_mesh);
+
+  const Span<pbvh::MultiresNode> nodes = view.tree->nodes<pbvh::MultiresNode>();
+  const IndexMask all_nodes(nodes.index_range());
   IndexMaskMemory memory;
-  const IndexMask changed_nodes = sync_vertex_attr<float4>(
-      view, multires.colors(), view.colors, view_grid_size(view, multires), dirty_colors, memory);
+  IndexMask changed_nodes;
+
+  if (layers.is_empty()) {
+    changed_nodes = sync_vertex_attr<float4>(
+        view, fine_colors, view.colors, view_grid_size(view, multires), dirty_colors, memory);
+  }
+  else {
+    const float4 single_base_color = fine_colors.is_empty() ?
+                                         sculpt_layer::base_color_single(base_mesh).value_or(
+                                             float4(1.0f)) :
+                                         float4(1.0f);
+    const float4 single_base_premult = sculpt_layer::premultiply_color(single_base_color);
+
+    const Span<int> map = view.to_fine_vert_map;
+    if (view.colors.size() != map.size() || dirty_colors.is_empty()) {
+      view.colors.reinitialize(map.size());
+      MutableSpan<float4> coarse_span = view.colors;
+      threading::parallel_for(map.index_range(), 4096, [&](const IndexRange range) {
+        composite_coarse_color_range(fine_colors,
+                                     single_base_premult,
+                                     map.slice(range),
+                                     layers.as_span(),
+                                     coarse_span.slice(range));
+      });
+      changed_nodes = all_nodes;
+    }
+    else {
+      const int coarse_grid_size = view_grid_size(view, multires);
+      const IndexMask stale_nodes = stale_coarse_nodes(view, dirty_colors, memory);
+      MutableSpan<float4> coarse_span = view.colors;
+      stale_nodes.foreach_index(
+          [&](const int node_i) {
+            const IndexRange node_range = nodes[node_i].range(coarse_grid_size);
+            composite_coarse_color_range(fine_colors,
+                                         single_base_premult,
+                                         map.slice(node_range),
+                                         layers.as_span(),
+                                         coarse_span.slice(node_range));
+          },
+          exec_mode::grain_size(1));
+      changed_nodes = stale_nodes;
+    }
+  }
+
   if (changed_nodes.is_empty()) {
     return;
   }
@@ -447,7 +515,7 @@ static std::unique_ptr<MultiresCoarseView> build_coarse_view(const Mesh &base_me
   if (!multires.hidden_faces().is_empty()) {
     sync_hidden_faces(*view, base_mesh, multires, {});
   }
-  if (!multires.colors().is_empty()) {
+  if (!multires.colors().is_empty() || sculpt_layer::mesh_has_visible_color_layers(base_mesh)) {
     sync_colors(*view, base_mesh, multires, {});
   }
 
@@ -489,8 +557,9 @@ MultiresCoarseView *MultiresolutionRuntime::ensure_coarse_view(const Mesh &base_
   if (!dirty.visibility.is_empty()) {
     sync_hidden_faces(view, base_mesh, multires, dirty.visibility);
   }
-  if (!dirty.colors.is_empty()) {
-    sync_colors(view, base_mesh, multires, dirty.colors);
+  if (view.colors_dirty || !dirty.colors.is_empty()) {
+    sync_colors(view, base_mesh, multires, view.colors_dirty ? BitVector<>() : dirty.colors);
+    view.colors_dirty = false;
   }
   return &view;
 }

@@ -2582,6 +2582,13 @@ void BKE_sculpt_color_layer_create_if_needed(Object *object)
   using namespace blender::bke;
   Mesh *orig_me = BKE_object_get_original_mesh(object);
 
+  if (sculpt_layer::active_layer(*orig_me) != nullptr) {
+    if (sculpt_layer::ensure_base_color_placeholder(*orig_me)) {
+      DEG_id_tag_update(&orig_me->id, ID_RECALC_GEOMETRY_ALL_MODES);
+    }
+    return;
+  }
+
   if (BKE_id_attributes_color_find(&orig_me->id, orig_me->active_color_attribute)) {
     return;
   }

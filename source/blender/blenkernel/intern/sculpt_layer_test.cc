@@ -85,7 +85,11 @@ TEST_F(SculptLayerTest, AddAndRemoveLayers)
   ASSERT_NE(layer0, nullptr);
   EXPECT_STREQ(layer0->name, "Layer 1");
   EXPECT_FLOAT_EQ(layer0->opacity, 1.0f);
+  EXPECT_FLOAT_EQ(layer0->displacement_weight, 1.0f);
+  EXPECT_FLOAT_EQ(layer0->color_weight, 1.0f);
   EXPECT_TRUE(layer0->is_visible);
+  EXPECT_TRUE(layer0->is_displacement_visible);
+  EXPECT_TRUE(layer0->is_color_visible);
 
   add_layer(*mesh, "Layer 1");
   EXPECT_EQ(mesh->sculpt_layers_len, 2);
@@ -355,6 +359,34 @@ TEST_F(SculptLayerTest, RenameLayerToExistingNameCollides)
   rename_layer(*mesh, layer2, "Detail");
 
   EXPECT_STREQ(layer2.name, "Detail.001");
+}
+
+TEST_F(SculptLayerTest, ChannelWeightsAndVisibility)
+{
+  mesh = create_test_mesh();
+  add_layer(*mesh, "Layer");
+  SculptLayer &layer = mesh->sculpt_layers[0];
+
+  layer.opacity = 0.5f;
+  layer.displacement_weight = 0.8f;
+  layer.color_weight = 0.4f;
+
+  EXPECT_FLOAT_EQ(effective_displacement_weight(layer), 0.4f);
+  EXPECT_FLOAT_EQ(effective_color_weight(layer), 0.2f);
+
+  layer.is_displacement_visible = false;
+  EXPECT_FLOAT_EQ(effective_displacement_weight(layer), 0.0f);
+  EXPECT_FLOAT_EQ(effective_color_weight(layer), 0.2f);
+
+  layer.is_displacement_visible = true;
+  layer.is_color_visible = false;
+  EXPECT_FLOAT_EQ(effective_displacement_weight(layer), 0.4f);
+  EXPECT_FLOAT_EQ(effective_color_weight(layer), 0.0f);
+
+  layer.is_color_visible = true;
+  layer.is_visible = false;
+  EXPECT_FLOAT_EQ(effective_displacement_weight(layer), 0.0f);
+  EXPECT_FLOAT_EQ(effective_color_weight(layer), 0.0f);
 }
 
 }  // namespace blender::bke::sculpt_layer::tests

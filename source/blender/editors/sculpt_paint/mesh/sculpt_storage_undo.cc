@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include <cstdlib>
+#include <cstring>
 
 #include "MEM_guardedalloc.h"
 
@@ -11,6 +12,7 @@
 
 #include "BLI_math_vector.hh"
 
+#include "BKE_attribute.h"
 #include "BKE_attribute_math.hh"
 #include "BKE_attribute_storage.hh"
 #include "BKE_context.hh"
@@ -135,6 +137,12 @@ static void remove_layer_attributes(Mesh &mesh, const StringRef attr_name)
   }
 }
 
+static void remove_layer_with_colors(Mesh &mesh, const StringRef layer_name)
+{
+  remove_layer_attributes(mesh, bke::sculpt_layer::attr_name_from_layer_name(layer_name));
+  remove_layer_attributes(mesh, bke::sculpt_layer::color_attr_name_from_layer_name(layer_name));
+}
+
 static void rename_layer_attributes(Mesh &mesh,
                                     const StringRef old_attr_name,
                                     const StringRef new_attr_name)
@@ -175,6 +183,9 @@ static void rename_changed_layer_attributes(Mesh &mesh,
       rename_layer_attributes(mesh,
                               bke::sculpt_layer::attr_name_from_layer_name(from_name),
                               bke::sculpt_layer::attr_name_from_layer_name(to_name));
+      rename_layer_attributes(mesh,
+                              bke::sculpt_layer::color_attr_name_from_layer_name(from_name),
+                              bke::sculpt_layer::color_attr_name_from_layer_name(to_name));
     }
   }
 }
@@ -226,26 +237,42 @@ static void restore_morph_deleted(Mesh &mesh, const Vector<AttributeDiff> &diffs
   }
 }
 
-template<typename Fn>
-static void modify_float3_attribute(
+template<typename AttrT, typename SpanT = AttrT, typename Fn>
+static void modify_point_attribute(
     Mesh &mesh, const int level, const StorageTarget target, const StringRef name, Fn &&fn)
 {
   if (target == StorageTarget::Top) {
     BLI_assert(mesh.multires != nullptr);
-    fn(mesh.multires->top_attribute_for_write<float3>(name));
+    fn(mesh.multires->top_attribute_for_write<AttrT>(name).template cast<SpanT>());
   }
   else if (mesh.multires != nullptr && level > 0) {
-    fn(mesh.multires->attribute_for_write<float3>(name));
-  }
-  else if (name == "position") {
-    fn(mesh.vert_positions_for_write());
+    fn(mesh.multires->attribute_for_write<AttrT>(name).template cast<SpanT>());
   }
   else {
-    bke::SpanAttributeWriter<float3> writer =
-        mesh.attributes_for_write().lookup_or_add_for_write_span<float3>(name,
-                                                                         bke::AttrDomain::Point);
-    fn(writer.span);
+    if constexpr (std::is_same_v<AttrT, float3>) {
+      if (name == "position") {
+        fn(mesh.vert_positions_for_write());
+        return;
+      }
+    }
+    bke::SpanAttributeWriter<AttrT> writer =
+        mesh.attributes_for_write().lookup_or_add_for_write_span<AttrT>(name,
+                                                                        bke::AttrDomain::Point);
+    fn(writer.span.template cast<SpanT>());
     writer.finish();
+  }
+}
+
+template<typename Fn>
+static void modify_layer_diff_attribute(
+    Mesh &mesh, const int level, const StorageTarget target, const AttributeDiff &diff, Fn &&fn)
+{
+  if (diff.type == bke::AttrType::ColorFloat) {
+    modify_point_attribute<ColorGeometry4f, float4>(mesh, level, target, diff.name, fn);
+  }
+  else {
+    BLI_assert(diff.type == bke::AttrType::Float3);
+    modify_point_attribute<float3>(mesh, level, target, diff.name, fn);
   }
 }
 
@@ -254,27 +281,20 @@ static void restore_deleted_layer_attributes(Mesh &mesh,
                                              const Vector<AttributeDiff> &curr_diffs,
                                              const Vector<AttributeDiff> &top_diffs)
 {
-  for (const AttributeDiff &diff : curr_diffs) {
-    if (diff.kind != AttributeDiff::Kind::Deleted) {
-      continue;
-    }
-    BLI_assert(diff.type == bke::AttrType::Float3);
-    const Span<float3> values = diff.values.as_span().cast<float3>();
-    modify_float3_attribute(mesh,
-                            curr_level_before,
-                            StorageTarget::Curr,
-                            diff.name,
-                            [&](const MutableSpan<float3> dst) { dst.copy_from(values); });
-  }
-  if (mesh.multires != nullptr) {
-    for (const AttributeDiff &diff : top_diffs) {
+  auto restore = [&](const StorageTarget target, const Vector<AttributeDiff> &diffs) {
+    for (const AttributeDiff &diff : diffs) {
       if (diff.kind != AttributeDiff::Kind::Deleted) {
         continue;
       }
-      BLI_assert(diff.type == bke::AttrType::Float3);
-      mesh.multires->top_attribute_for_write<float3>(diff.name).copy_from(
-          diff.values.as_span().cast<float3>());
+      modify_layer_diff_attribute(
+          mesh, curr_level_before, target, diff, [&]<typename T>(const MutableSpan<T> dst) {
+            dst.copy_from(diff.values.as_span().cast<T>());
+          });
     }
+  };
+  restore(StorageTarget::Curr, curr_diffs);
+  if (mesh.multires != nullptr) {
+    restore(StorageTarget::Top, top_diffs);
   }
 }
 
@@ -284,17 +304,31 @@ static void restore_merged_attributes(Mesh &mesh,
                                       const Vector<AttributeDiff> &diffs)
 {
   for (const AttributeDiff &diff : diffs) {
+    if (diff.kind == AttributeDiff::Kind::Added) {
+      if (target == StorageTarget::Top) {
+        if (mesh.multires != nullptr) {
+          mesh.multires->top_attribute_storage.wrap().remove(diff.name);
+        }
+      }
+      else if (mesh.multires != nullptr && level > 0) {
+        mesh.multires->curr_attribute_storage.wrap().remove(diff.name);
+      }
+      else {
+        mesh.attributes_for_write().remove(diff.name);
+      }
+      continue;
+    }
     if (diff.kind != AttributeDiff::Kind::Modified) {
       continue;
     }
-    BLI_assert(diff.type == bke::AttrType::Float3);
     const Span<std::byte> stored = diff.values.as_span();
     if (stored.is_empty()) {
       continue;
     }
-    modify_float3_attribute(mesh, level, target, diff.name, [&](const MutableSpan<float3> dst) {
-      scatter_blocks<float3>(dst, diff.blocks, stored);
-    });
+    modify_layer_diff_attribute(
+        mesh, level, target, diff, [&]<typename T>(const MutableSpan<T> dst) {
+          scatter_blocks<T>(dst, diff.blocks, stored);
+        });
   }
 }
 
@@ -302,22 +336,111 @@ static const AttributeDiff *find_layer_diff(const Vector<AttributeDiff> &diffs,
                                             const AttributeDiff::Kind kind)
 {
   for (const AttributeDiff &diff : diffs) {
-    if (diff.kind == kind) {
+    if (diff.kind == kind && !bke::sculpt_layer::is_color_layer_attr_name(diff.name)) {
       return &diff;
     }
   }
   return nullptr;
 }
 
+static void capture_color_storage(ColorStorageBackup &r_backup,
+                                  const bke::AttributeStorage &storage,
+                                  const StringRef name)
+{
+  const bke::Attribute *attr = storage.lookup(name);
+  if (attr == nullptr) {
+    return;
+  }
+  r_backup.valid = true;
+  r_backup.domain = attr->domain();
+  r_backup.type = attr->data_type();
+  r_backup.size = attr->data().size();
+  if (attr->storage_type() == bke::GList::StorageType::Single) {
+    const GPointer value = std::get<GPointer>(attr->data().values());
+    r_backup.is_single = true;
+    r_backup.bytes.resize(value.type()->size);
+    memcpy(r_backup.bytes.data(), value.get(), value.type()->size);
+  }
+  else {
+    const GSpan values = std::get<GSpan>(attr->data().values());
+    r_backup.is_single = false;
+    r_backup.bytes.resize(values.size_in_bytes());
+    memcpy(r_backup.bytes.data(), values.data(), values.size_in_bytes());
+  }
+}
+
+static void restore_color_storage(bke::AttributeStorage &storage,
+                                  const StringRef name,
+                                  const ColorStorageBackup &backup,
+                                  const bool remove_if_missing)
+{
+  if (!backup.valid) {
+    if (remove_if_missing) {
+      storage.remove(name);
+    }
+    return;
+  }
+  const CPPType &type = bke::attribute_type_to_cpp_type(backup.type);
+  bke::GList data = backup.is_single ?
+                        bke::GList(
+                            type,
+                            bke::GList::SingleData::ForValue(GPointer(type, backup.bytes.data())),
+                            backup.size) :
+                        bke::GList(GArray(GSpan(type, backup.bytes.data(), backup.size)));
+  if (bke::Attribute *attr = storage.lookup(name)) {
+    attr->assign_data(std::move(data));
+  }
+  else {
+    storage.add(std::string(name), backup.domain, std::move(data));
+  }
+}
+
+void push_base_color_backup(const Mesh &mesh)
+{
+  StorageUndoStep *us = get_init_step();
+  if (!us) {
+    return;
+  }
+  BaseColorBackup &backup = us->color_backup;
+  backup = {};
+  backup.base_name = mesh.active_color_attribute ? mesh.active_color_attribute : "";
+  if (!backup.base_name.empty()) {
+    capture_color_storage(backup.base, mesh.attribute_storage.wrap(), backup.base_name);
+  }
+  if (mesh.multires != nullptr) {
+    capture_color_storage(backup.curr, mesh.multires->curr_attribute_storage.wrap(), "Color");
+    capture_color_storage(backup.top, mesh.multires->top_attribute_storage.wrap(), "Color");
+  }
+}
+
+static void restore_base_color_backup(Mesh &mesh, const BaseColorBackup &backup)
+{
+  if (!backup.base_name.empty() && backup.base.valid) {
+    restore_color_storage(mesh.attribute_storage.wrap(), backup.base_name, backup.base, false);
+  }
+  else if (backup.base_name.empty() && mesh.active_color_attribute != nullptr) {
+    mesh.attribute_storage.wrap().remove(mesh.active_color_attribute);
+    BKE_id_attributes_active_color_set(&mesh.id, std::nullopt);
+    BKE_id_attributes_default_color_set(&mesh.id, std::nullopt);
+  }
+  if (mesh.multires != nullptr) {
+    restore_color_storage(
+        mesh.multires->curr_attribute_storage.wrap(), "Color", backup.curr, true);
+    restore_color_storage(mesh.multires->top_attribute_storage.wrap(), "Color", backup.top, true);
+  }
+}
+
 static float merge_src_weight(const StorageUndoStep &us)
 {
   const int index = us.state_before.active_layer_index;
   BLI_assert(index >= 0 && index < int(us.layers_before.layers.size()));
-  return bke::sculpt_layer::effective_layer_weight(us.layers_before.layers[index]);
+  return bke::sculpt_layer::effective_displacement_weight(us.layers_before.layers[index]);
 }
 
 static void undo_merge_to_base(Mesh &mesh, const StorageUndoStep &us)
 {
+  restore_base_color_backup(mesh, us.color_backup);
+
   const float weight = -merge_src_weight(us);
   if (weight == 0.0f) {
     return;
@@ -325,7 +448,7 @@ static void undo_merge_to_base(Mesh &mesh, const StorageUndoStep &us)
   const int level = us.state_before.curr_level;
   if (const AttributeDiff *curr = find_layer_diff(us.curr_diffs, AttributeDiff::Kind::Deleted)) {
     BLI_assert(curr->type == bke::AttrType::Float3);
-    modify_float3_attribute(
+    modify_point_attribute<float3>(
         mesh, level, StorageTarget::Curr, "position", [&](const MutableSpan<float3> base) {
           bke::sculpt_layer::apply_displacement(
               curr->values.as_span().cast<float3>(), weight, base);
@@ -346,6 +469,7 @@ static void update_after_restore(Object &object,
                                  const bool positions_changed)
 {
   const bool need_geometry = layer::sync_after_layer_change(object, depsgraph, positions_changed);
+  layer::tag_colors_changed(object);
 
   bke::pbvh::Tree *pbvh = bke::object::pbvh_get(object);
   if (pbvh != nullptr) {
@@ -880,7 +1004,7 @@ static void restore_swap_diffs(Object &object,
       restore_swap_active_shapekey(object, mesh, diff);
       continue;
     }
-    modify_float3_attribute(mesh, level, target, name, [&](const MutableSpan<float3> dst) {
+    modify_point_attribute<float3>(mesh, level, target, name, [&](const MutableSpan<float3> dst) {
       swap_flip_span(dst, diff);
     });
   }
@@ -898,7 +1022,7 @@ void undo_step_impl(Object &object, StorageUndoStep &us, Depsgraph *depsgraph)
             us.state_after.active_layer_index < int(us.layers_after.layers.size()))
         {
           const SculptLayer &added = us.layers_after.layers[us.state_after.active_layer_index];
-          remove_layer_attributes(mesh, bke::sculpt_layer::attr_name_from_layer_name(added.name));
+          remove_layer_with_colors(mesh, added.name);
         }
         update_after_restore(object, *depsgraph, false);
         break;
@@ -908,7 +1032,7 @@ void undo_step_impl(Object &object, StorageUndoStep &us, Depsgraph *depsgraph)
             us.state_after.active_layer_index < int(us.layers_after.layers.size()))
         {
           const SculptLayer &added = us.layers_after.layers[us.state_after.active_layer_index];
-          remove_layer_attributes(mesh, bke::sculpt_layer::attr_name_from_layer_name(added.name));
+          remove_layer_with_colors(mesh, added.name);
         }
         update_after_restore(object, *depsgraph, true);
         break;
@@ -1078,6 +1202,10 @@ void undo_step_impl(Object &object, StorageUndoStep &us, Depsgraph *depsgraph)
       multires.hidden_verts_free();
 
       for (const AttributeDiff &diff : us.top_diffs) {
+        if (diff.kind == AttributeDiff::Kind::Added) {
+          multires.top_attribute_storage.wrap().remove(diff.name);
+          continue;
+        }
         BLI_assert(diff.kind == AttributeDiff::Kind::Modified);
 
         bke::attribute_math::to_static_type(diff.type, [&]<typename T>() {
@@ -1114,6 +1242,11 @@ void undo_step_impl(Object &object, StorageUndoStep &us, Depsgraph *depsgraph)
           bke::attribute_math::to_static_type(diff.type, [&]<typename T>() {
             if constexpr (is_type_supported<T>) {
               if (multires.curr_level > 0) {
+                if constexpr (std::is_same_v<T, ColorGeometry4f>) {
+                  if (diff.name == "Color" && multires.colors().is_empty()) {
+                    multires.ensure_colors(base_mesh);
+                  }
+                }
                 MutableSpan<T> attr = multires.attribute_for_write<T>(diff.name);
                 scatter_blocks(attr, diff.blocks, diff.values);
               }
@@ -1350,6 +1483,7 @@ void free_storage_payload(undo::SculptUndoStep &us)
   us.top_diffs.~Vector();
   us.curr_diffs.~Vector();
   us.face_diffs.~Vector();
+  us.color_backup.~BaseColorBackup();
   us.layers_before.~LayerSnapshot();
   us.layers_after.~LayerSnapshot();
   us.object_name.~basic_string();

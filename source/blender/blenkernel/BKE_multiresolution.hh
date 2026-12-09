@@ -157,6 +157,7 @@ struct MultiresCoarseView {
   int coarse_base_rel = 0;
 
   int faces_per_corner = 1;
+  bool colors_dirty = false;
 };
 
 struct MultiresolutionRuntime {
@@ -252,7 +253,8 @@ void apply_mask_propagation(Span<float> old_masks,
 
 bool calc_color_propagation_rgb(Span<float4> old_colors,
                                 Span<float4> new_colors,
-                                MutableSpan<float4> r_rgb_packed);
+                                MutableSpan<float4> r_rgb_packed,
+                                bool premultiplied = false);
 
 void calc_color_propagation_alpha(Span<float4> old_colors,
                                   Span<float4> new_colors,
@@ -261,12 +263,14 @@ void calc_color_propagation_alpha(Span<float4> old_colors,
 void apply_color_propagation_range(Span<float4> old_colors,
                                    Span<float4> rgb_packed,
                                    Span<float2> alpha_packed,
-                                   MutableSpan<float4> r_new_colors);
+                                   MutableSpan<float4> r_new_colors,
+                                   bool premultiplied = false);
 
 void apply_color_propagation(Span<float4> old_colors,
                              Span<float4> rgb_packed,
                              Span<float2> alpha_packed,
-                             MutableSpan<float4> r_new_colors);
+                             MutableSpan<float4> r_new_colors,
+                             bool premultiplied = false);
 
 }  // namespace multiresolution
 

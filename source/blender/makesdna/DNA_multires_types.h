@@ -135,7 +135,7 @@ struct Multiresolution {
   MutableSpan<float3> normals_for_write() const;
 
   MutableSpan<float> ensure_masks();
-  MutableSpan<float4> ensure_colors();
+  MutableSpan<float4> ensure_colors(const Mesh &base_mesh);
   MutableSpan<bool> ensure_hidden_verts();
   MutableSpan<bool> ensure_hidden_faces();
   void hide_face_flush();

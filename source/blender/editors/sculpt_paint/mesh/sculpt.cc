@@ -182,25 +182,47 @@ bool shape_key_check(const Object &ob, ReportList *reports)
   return true;
 }
 
-bool sculpt_layer_check(const Object &ob, ReportList *reports)
+bool sculpt_layer_check(const Object &ob, ReportList *reports, const bool is_color)
 {
   const Mesh &mesh = *id_cast<const Mesh *>(ob.data);
   const SculptLayer *layer = bke::sculpt_layer::active_layer(mesh);
   if (layer == nullptr) {
     return true;
   }
-  if (!layer->is_visible) {
+
+  auto report = [&](const char *text) {
     if (reports) {
-      BKE_reportf(reports, RPT_WARNING, "The active sculpt layer \"%s\" is hidden", layer->name);
+      BKE_reportf(reports, RPT_WARNING, text, layer->name);
     }
+  };
+
+  if (!layer->is_visible) {
+    report("The active layer \"%s\" is hidden");
     return false;
   }
   if (layer->opacity == 0.0f) {
-    if (reports) {
-      BKE_reportf(
-          reports, RPT_WARNING, "The active sculpt layer \"%s\" has zero opacity", layer->name);
-    }
+    report("The active layer \"%s\" has zero opacity");
     return false;
+  }
+  if (!is_color) {
+    if (!layer->is_displacement_visible) {
+      report("The active layer \"%s\" has displacement hidden");
+      return false;
+    }
+    if (layer->displacement_weight == 0.0f) {
+      report("The active layer \"%s\" has zero displacement weight");
+      return false;
+    }
+  }
+  else {
+    if (!layer->is_color_visible) {
+      report("The active layer \"%s\" has color hidden");
+      return false;
+    }
+    if (layer->color_weight == 0.0f) {
+      report("The active layer \"%s\" has zero color weight");
+      return false;
+    }
   }
   return true;
 }
@@ -1480,15 +1502,25 @@ static void restore_color_from_undo_step(Object &object)
           },
           exec_mode::grain_size(64));
 
+      const bool has_active_layer = bke::sculpt_layer::active_layer(mesh) != nullptr;
+      const MutableSpan<float4> all_colors = has_active_layer ?
+                                                 bke::sculpt_layer::active_layer_colors_for_write(
+                                                     mesh) :
+                                                 mesh.multires->colors_for_write();
+
       node_mask.foreach_index(
           [&](const int i) {
             Multiresolution &multires = *mesh.multires;
             const IndexRange node_range = nodes[i].range(multires.grid_size());
             const Span<float4> orig_data = *orig_color_data_lookup_multires(object, nodes[i]);
-            const MutableSpan<float4> colors = multires.colors_for_write().slice(node_range);
+            const MutableSpan<float4> colors = all_colors.slice(node_range);
             colors.copy_from(orig_data);
           },
           exec_mode::grain_size(1));
+      if (has_active_layer) {
+        mesh.multires->runtime->tag_curr_attr(
+            bke::sculpt_layer::active_layer_color_attr_name(mesh));
+      }
       pbvh.tag_attribute_changed(node_mask, mesh.active_color_attribute);
       break;
     }
@@ -1600,8 +1632,9 @@ void restore_position_from_undo_step(const Depsgraph &depsgraph, Object &object)
   float layer_inv_opacity = 1.0f;
   const bool has_active_layer = mesh.active_layer_index != -1;
   if (has_active_layer) {
-    const float opacity = mesh.sculpt_layers[mesh.active_layer_index].opacity;
-    layer_inv_opacity = opacity != 0.0f ? 1.0f / opacity : 1.0f;
+    const float weight = bke::sculpt_layer::effective_displacement_weight(
+        mesh.sculpt_layers[mesh.active_layer_index]);
+    layer_inv_opacity = weight != 0.0f ? 1.0f / weight : 1.0f;
     layer_displacements = bke::sculpt_layer::active_layer_displacements_for_write(mesh);
   }
 
@@ -5591,7 +5624,7 @@ void flush_update_done(ViewContext &vc,
                        Object &ob,
                        const UpdateType update_type)
 {
-  if (update_type == UpdateType::Position) {
+  if (ELEM(update_type, UpdateType::Position, UpdateType::Color)) {
     if (bke::pbvh::Tree *pbvh = bke::object::pbvh_get(ob)) {
       pbvh->clear_layer_non_zero_nodes_cache();
     }
@@ -6278,9 +6311,12 @@ static wmOperatorStatus sculpt_brush_stroke_invoke(bContext *C,
     MEM_delete(stroke);
     return OPERATOR_CANCELLED;
   }
-  if (!brush_type_is_attribute_only(brush.sculpt_brush_type) &&
-      !sculpt_layer_check(ob, op->reports))
+  const bool is_paint = brush_type_is_paint(brush.sculpt_brush_type);
+  if ((!brush_type_is_attribute_only(brush.sculpt_brush_type) || is_paint) &&
+      !sculpt_layer_check(ob, op->reports, is_paint))
   {
+    stroke->cancel(C);
+    MEM_delete(stroke);
     return OPERATOR_CANCELLED;
   }
   if (ELEM(brush.sculpt_brush_type,
@@ -8742,8 +8778,9 @@ PositionDeformData::PositionDeformData(const Depsgraph &depsgraph, Object &objec
   is_layer_active_ = mesh.active_layer_index != -1;
   if (is_layer_active_) {
     layer_displacements_ = bke::sculpt_layer::active_layer_displacements_for_write(mesh);
-    const float opacity = mesh.sculpt_layers[mesh.active_layer_index].opacity;
-    layer_inv_opacity_ = opacity != 0.0f ? 1.0f / opacity : 1.0f;
+    const float weight = bke::sculpt_layer::effective_displacement_weight(
+        mesh.sculpt_layers[mesh.active_layer_index]);
+    layer_inv_opacity_ = weight != 0.0f ? 1.0f / weight : 1.0f;
   }
 }
 
@@ -8801,7 +8838,8 @@ MultiresDeformData::MultiresDeformData(Mesh &mesh)
 
   if (active_layer) {
     displacements = bke::sculpt_layer::active_layer_displacements_for_write(mesh);
-    inv_opacity = active_layer->opacity != 0.0f ? 1.0f / active_layer->opacity : 1.0f;
+    const float weight = bke::sculpt_layer::effective_displacement_weight(*active_layer);
+    inv_opacity = weight != 0.0f ? 1.0f / weight : 1.0f;
   }
 
   if (apply_base) {
